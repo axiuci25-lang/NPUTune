@@ -2,13 +2,9 @@ package com.nputune.ui
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -42,6 +38,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -61,6 +58,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -374,21 +372,10 @@ private fun PageHeader(eyebrow: String, title: String, subtitle: String) {
     }
 }
 
+/** 静态圆点（不做常驻无限动画，避免 60fps 持续重绘占用 GPU/CPU）。 */
 @Composable
 private fun PulseDot(color: Color, size: Dp = 5.dp) {
-    val transition = rememberInfiniteTransition(label = "pulse")
-    val a by transition.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(1100), RepeatMode.Reverse),
-        label = "pulseAlpha",
-    )
-    Box(
-        modifier = Modifier.size(size * 2.4f).clip(RoundedCornerShape(999.dp)).background(color.copy(alpha = 0.12f * a)),
-        contentAlignment = Alignment.Center,
-    ) {
-        Box(Modifier.size(size).clip(RoundedCornerShape(999.dp)).background(color.copy(alpha = a)))
-    }
+    Box(Modifier.size(size).clip(RoundedCornerShape(999.dp)).background(color))
 }
 
 @Composable
@@ -883,7 +870,7 @@ private fun OverviewPage(s: JsonObject, history: List<HistoryPoint>, exePath: St
                         Spacer(Modifier.width(8.dp))
                         Txt(
                             if (model.bool("ready")) {
-                                "ONNX GRU 就绪" + (topIdx?.let { " · 最高概率 ${LEVEL_NAMES[it + 1] ?: ""} ${String.format(Locale.US, "%.0f%%", probs[it] * 100)}" } ?: "")
+                                "ONNX GRU 就绪 · CPU 单线程" + (topIdx?.let { " · 最高概率 ${LEVEL_NAMES[it + 1] ?: ""} ${String.format(Locale.US, "%.0f%%", probs[it] * 100)}" } ?: "")
                             } else "模型未就绪（回退规则引擎）",
                             color = p.subText,
                             size = 12,
@@ -923,7 +910,7 @@ private fun OverviewPage(s: JsonObject, history: List<HistoryPoint>, exePath: St
                     size = 12,
                 )
                 Spacer(Modifier.height(4.dp))
-                Txt("后端 ${s.str("backend", "-")} · 采样周期 ${s.objOrNull("settings")?.int("sample_interval_ms", 1000)} ms", color = p.placeholder, size = 11)
+                Txt("后端 ${s.str("backend", "-")} · 采样间隔 ${s.objOrNull("settings")?.int("sample_interval_ms", 3000)} ms", color = p.placeholder, size = 11)
             }
         }
         if (narrow) {
@@ -975,7 +962,7 @@ private fun HistoryCard(s: JsonObject, history: List<HistoryPoint>) {
     TechCard(modifier = Modifier.fillMaxWidth()) {
         SectionHeader(
             title = "历史曲线",
-            subtitle = "最近 ${history.size} 个采样点 · 采样周期 ${s.objOrNull("settings")?.int("sample_interval_ms", 1000)} ms · 累计周期 ${s.int("tick", 0)}",
+            subtitle = "最近 ${history.size} 个采样点 · 采样间隔 ${s.objOrNull("settings")?.int("sample_interval_ms", 3000)} ms · 累计周期 ${s.int("tick", 0)}",
             trailing = {
                 Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
                     LegendDot(p.accent, "NPU 利用率 0–100%")
@@ -1332,6 +1319,7 @@ private fun ModelPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Pill(if (ready) "ONNX Runtime 就绪" else "未就绪", if (ready) p.success else p.danger)
                     Pill(model.str("version", "?"), p.accent)
+                    Pill("执行设备：${model.str("device", "CPU · 单线程")}", p.accent2)
                     if (warmup) Pill("预热中 · 规则兜底", p.warning)
                     if (model.int("manual_boost_ticks", 0) > 0) {
                         Pill("手动强反馈定向学习中 · 剩 ${model.int("manual_boost_ticks", 0)} 周期", p.accent2)
@@ -1536,7 +1524,7 @@ private fun SettingsPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
     val st = s.objOrNull("settings") ?: return
     val backend = st.str("backend", "real")
     val theme = st.str("theme", "system")
-    val interval = st.int("sample_interval_ms", 1000)
+    val interval = st.int("sample_interval_ms", 3000)
 
     PageHeader(
         eyebrow = "Settings",
@@ -1569,12 +1557,56 @@ private fun SettingsPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
             }
         }
         RowDivider()
-        SettingBlock("采样周期", "越短响应越快；默认 1 秒，兼顾模型时序特征与开销") {
+        val secLabel = if (interval % 1000 == 0) (interval / 1000).toString() else String.format(Locale.US, "%.1f", interval / 1000.0)
+        var customSec by remember(interval) { mutableStateOf(secLabel) }
+        SettingBlock("采样间隔（时间设置）", "默认 3 秒；间隔越长采样/推理/界面刷新越少、越省电。可选预设或自定义 0.5–300 秒") {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for ((ms, label) in listOf(500 to "500 ms", 1000 to "1 秒", 2000 to "2 秒", 5000 to "5 秒")) {
+                for ((ms, label) in listOf(1000 to "1 秒", 2000 to "2 秒", 3000 to "3 秒", 5000 to "5 秒", 10000 to "10 秒", 30000 to "30 秒", 60000 to "60 秒")) {
                     ChoiceChip(label, selected = interval == ms) {
                         onSend(buildJsonObject { put("cmd", "set_settings"); put("sample_interval_ms", ms) })
                     }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            val customMs = ((customSec.toDoubleOrNull() ?: 0.0) * 1000.0).toLong()
+            val valid = customMs in 500..300000
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                BasicTextField(
+                    value = customSec,
+                    onValueChange = { raw ->
+                        customSec = raw.filter { it.isDigit() || it == '.' }.take(6)
+                    },
+                    singleLine = true,
+                    textStyle = TextStyle(color = p.text, fontSize = 13.sp),
+                    cursorBrush = SolidColor(p.accent),
+                    modifier = Modifier.width(112.dp),
+                    decorationBox = { inner ->
+                        Box(
+                            Modifier
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(p.surfaceHigh)
+                                .border(1.dp, if (valid) p.cardBorder else p.danger.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
+                                .padding(horizontal = 12.dp),
+                            contentAlignment = Alignment.CenterStart,
+                        ) {
+                            if (customSec.isEmpty()) Txt("自定义秒数", color = p.placeholder, size = 12)
+                            inner()
+                        }
+                    },
+                )
+                Txt("秒（0.5–300）", color = p.subText, size = 12)
+                UiButton(
+                    text = "应用自定义",
+                    onClick = {
+                        onSend(buildJsonObject { put("cmd", "set_settings"); put("sample_interval_ms", customMs) })
+                    },
+                    kind = UiButtonKind.Primary,
+                    enabled = valid,
+                    compact = true,
+                )
+                if (!valid && customSec.isNotEmpty()) {
+                    Txt("请输入 0.5–300 之间的秒数", color = p.danger, size = 12)
                 }
             }
         }

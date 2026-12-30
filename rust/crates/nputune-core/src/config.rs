@@ -26,7 +26,9 @@ pub struct Config {
     pub minimize_to_tray: bool,
     /// 主题：system / light / dark
     pub theme: String,
-    /// 采样周期（毫秒）
+    /// 配置版本：0/缺失 = 旧版（默认 1 秒采样），1 = 默认 3 秒采样并支持 0.5–300 秒自定义
+    pub config_version: u32,
+    /// 采样间隔（毫秒），0.25–300 秒
     pub sample_interval_ms: u64,
     /// 后端：real（真实 Windows 指标）| mock（模拟，用于无 NPU 机器或演示）
     pub backend: String,
@@ -50,7 +52,8 @@ impl Default for Config {
             autostart: false,
             minimize_to_tray: true,
             theme: "system".into(),
-            sample_interval_ms: 1000,
+            config_version: 1,
+            sample_interval_ms: 3000,
             backend: "real".into(),
             mock_scenario: "light".into(),
             log_samples: true,
@@ -72,7 +75,7 @@ impl Config {
         self.manual_level = self.manual_level.clamp(1, 5);
         self.perf_floor = self.perf_floor.clamp(1, 5);
         self.temp_wall_c = self.temp_wall_c.clamp(55.0, 100.0);
-        self.sample_interval_ms = self.sample_interval_ms.clamp(250, 10_000);
+        self.sample_interval_ms = self.sample_interval_ms.clamp(250, 300_000);
         if self.backend != "real" && self.backend != "mock" {
             self.backend = "real".into();
         }
@@ -91,10 +94,26 @@ impl Config {
     pub fn load(data_dir: &Path) -> Self {
         let p = Self::path(data_dir);
         match fs::read_to_string(&p) {
-            Ok(s) => match serde_json::from_str::<Config>(&s) {
-                Ok(mut c) => {
-                    c.sanitize();
-                    c
+            Ok(s) => match serde_json::from_str::<serde_json::Value>(&s) {
+                Ok(raw) => {
+                    let had_version = raw.get("config_version").is_some();
+                    match serde_json::from_value::<Config>(raw) {
+                        Ok(mut c) => {
+                            // 旧配置迁移：旧默认 1 秒采样偏频繁（每秒推理+刷新界面），统一迁到 3 秒；
+                            // 迁移只做一次，之后用户在设置里手动选择 1 秒会保留。
+                            if !had_version {
+                                if c.sample_interval_ms == 1000 {
+                                    c.sample_interval_ms = 3000;
+                                }
+                                c.config_version = 1;
+                                c.sanitize();
+                                let _ = c.save(data_dir);
+                            }
+                            c.sanitize();
+                            c
+                        }
+                        Err(_) => Self::default(),
+                    }
                 }
                 Err(_) => Self::default(),
             },
@@ -107,5 +126,42 @@ impl Config {
         let s = serde_json::to_string_pretty(self)?;
         fs::write(Self::path(data_dir), s)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_config_migrates_sampling_once() {
+        let dir = std::env::temp_dir().join(format!("nputune_cfg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // 旧版配置：没有 config_version，采样 1000ms
+        fs::write(
+            Config::path(&dir),
+            r#"{"mode":"smart","manual_level":3,"min_level":1,"max_level":5,"sample_interval_ms":1000,"backend":"real","theme":"system"}"#,
+        )
+        .unwrap();
+        let c1 = Config::load(&dir);
+        assert_eq!(c1.sample_interval_ms, 3000, "旧默认 1 秒应迁移为 3 秒");
+        assert_eq!(c1.config_version, 1);
+        assert!(Config::path(&dir).exists());
+        let saved = fs::read_to_string(Config::path(&dir)).unwrap();
+        assert!(saved.contains("\"config_version\": 1"));
+        assert!(saved.contains("\"sample_interval_ms\": 3000"));
+        // 用户之后显式改回 1000ms：已有版本号，不再迁移
+        let mut c2 = c1.clone();
+        c2.sample_interval_ms = 1000;
+        c2.save(&dir).unwrap();
+        let c3 = Config::load(&dir);
+        assert_eq!(c3.sample_interval_ms, 1000, "用户显式选择的 1 秒应保留");
+        // 新范围：允许最长 300 秒，超界夹紧
+        let mut c4 = Config::default();
+        c4.sample_interval_ms = 999_999;
+        c4.sanitize();
+        assert_eq!(c4.sample_interval_ms, 300_000);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

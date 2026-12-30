@@ -768,7 +768,8 @@ mod tests {
         // 单测环境下若未提供 onnxruntime.dll，插件应自动回退且给出告警
         let dir = std::env::temp_dir().join(format!("nputune_engine_test3_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::env::remove_var("NPUTUNE_ORT_DLL");
+        // 注意：不要在此修改全局 NPUTUNE_ORT_DLL，否则会与并行运行的模型测试竞争；
+        // 这里只断言“模型可用”或“回退规则引擎并告警”二者之一的稳定不变量。
         let mut cfg = mock_cfg();
         cfg.backend = "mock".into();
         let mut eng = engine_for_test(&dir, cfg);

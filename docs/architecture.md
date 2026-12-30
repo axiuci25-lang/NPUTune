@@ -59,9 +59,9 @@ pub trait Plugin: Send {
 
 ## 智能策略模型
 
-- **输入（14 维，按 1 秒采样归一化）**：NPU 利用率、CPU 封装功耗、温度、距温度墙裕度、CPU 利用率、是否接电、电池电量、区间下限、区间上限、负载类别（0–5 / 5）、GPU 3D 利用率、视频编解码利用率、NPU 活跃标志、GPU 活跃标志。
+- **输入（14 维，按采样间隔归一化；默认 3 秒）**：NPU 利用率、CPU 封装功耗、温度、距温度墙裕度、CPU 利用率、是否接电、电池电量、区间下限、区间上限、负载类别（0–5 / 5）、GPU 3D 利用率、视频编解码利用率、NPU 活跃标志、GPU 活跃标志。
 - **负载识别（6 类）**：空闲 / 轻办公 / NPU 推理 / 视频编解码 / 游戏图形 / 编译渲染；阈值 NPU≥8%→NPU 推理，视频≥12%→视频编解码，GPU 3D≥18%→游戏图形，CPU≥60%→编译渲染，否则低负载→轻办公/空闲。
-- **骨干**：单层 GRU，输入 14 → 隐层 16（`nputune_gru_h16.onnx`，6475 B，由 `python/make_model.py` 生成；ONNX 输入 `features[1,1,14]` + `h_in[1,1,16]`，输出 `y_h`）。
+- **骨干**：单层 GRU，输入 14 → 隐层 16（`nputune_gru_h16.onnx`，6475 B，由 `python/make_model.py` 生成；ONNX 输入 `features[1,1,14]` + `h_in[1,1,16]`，输出 `y_h`）；ONNX Runtime 显式只挂 **CPU Execution Provider（单线程）**，不走 DirectML/CUDA/GPU，也不占 NPU。
 - **策略头**：Rust 内实现的 30 → 5 线性 + softmax（16 维隐特征 + 14 维当前特征），初始权重来自 `last_layer_init.json`（6 类场景合成数据离线训练，700 epochs，训练集准确率 84.9%）。
 - **可解释性**：每次推理输出 5 档概率、中文原因（含负载识别提示）、Top-6 特征贡献（最高概率档与其他档的权重差 × 特征值）与最近 24 条决策历史。
 - **在线微调**：手动纠正为强标签——立即以 1.5× 学习率、1.5 倍样本权重执行 SGD，写入 64 条经验回放池并开启 20 个周期的定向学习（期间自动反馈权重 0.25→0.45，并回放手动样本 0.6）；自动决策仅作弱反馈（权重 0.25）；只更新最后一层，权重持久化，可重置回离线初值。
@@ -107,7 +107,8 @@ pub trait Plugin: Send {
 | `autostart` | `false` | 开机自启（写 `HKCU\...\Run`） |
 | `minimize_to_tray` | `true` | 关闭窗口时最小化到托盘（关闭则直接退出并恢复电源方案） |
 | `theme` | `system` | `system` / `light` / `dark` |
-| `sample_interval_ms` | `1000` | 采样周期（250..10000 ms） |
+| `config_version` | `1` | 配置版本；缺失时把旧默认 1000 ms 一次性迁移为 3000 ms |
+| `sample_interval_ms` | `3000` | 采样间隔（250..300000 ms，即 0.5–300 秒；设置页支持预设与自定义秒数） |
 | `backend` | `real` | `real` 真实指标 / `mock` 合成负载（无 NPU 机器可演示） |
 | `mock_scenario` | `light` | `idle` / `office` / `light` / `heavy` / `burst` / `thermal` / `video` / `game` / `compile` |
 | `log_samples` | `true` | 是否写 JSONL 采样日志 |

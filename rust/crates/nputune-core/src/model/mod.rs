@@ -8,6 +8,7 @@
 use crate::controller::{LoadClass, FEATURE_DIM, FEATURE_LABELS};
 use anyhow::{anyhow, Context, Result};
 use ort::environment::Environment;
+use ort::ep::CPU;
 use ort::session::Session;
 use ort::value::Tensor;
 use serde::{Deserialize, Serialize};
@@ -106,6 +107,7 @@ pub struct ModelStatus {
     pub ready: bool,
     pub version: String,
     pub backbone: String,
+    pub device: String,
     pub warmup: bool,
     pub samples: u64,
     pub updates: u64,
@@ -172,10 +174,14 @@ impl PolicyModel {
         let model_path = data_dir.join(MODEL_FILE_NAME);
         fs::write(&model_path, MODEL_BYTES).with_context(|| "写出内嵌 ONNX 模型失败")?;
 
+        // 明确只挂 CPU Execution Provider（单线程）：小模型仅 6.3KB，单步推理约百微秒，
+        // 绝不使用 GPU/DirectML/CUDA，也不与 NPU 抢资源；界面里的 GPU 占用来自 Compose/Skia 绘制。
         let session = Session::builder(env)
             .map_err(|e| anyhow!("ort builder: {e}"))?
             .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
             .map_err(|e| anyhow!("ort opt: {e}"))?
+            .with_execution_providers([CPU::default().build()])
+            .map_err(|e| anyhow!("ort cpu ep: {e}"))?
             .with_intra_threads(1)
             .map_err(|e| anyhow!("ort threads: {e}"))?
             .commit_from_file(&model_path)
@@ -587,6 +593,7 @@ impl PolicyModel {
             ready: onnx_ready,
             version: MODEL_VERSION.into(),
             backbone: "ONNX GRU(16) + Rust 线性输出层在线微调".into(),
+            device: "CPU · ONNX Runtime CPU EP · 1 线程".into(),
             warmup: self.updates < warmup_ticks,
             samples: self.samples,
             updates: self.updates,
