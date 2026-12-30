@@ -65,7 +65,7 @@ Copy-Item "$root\rust\target\release\nputune_core.dll" "$inputDir\nputune_core.d
 Copy-Item $ortDll "$inputDir\onnxruntime.dll"
 
 $common = @(
-    '--name', 'NPUTune', '--app-version', '0.1.0', '--vendor', 'axiuci',
+    '--name', 'NPUTune', '--app-version', '0.1.1', '--vendor', 'axiuci',
     '--description', 'NPUTune - Intel NPU power panel',
     '--input', $inputDir, '--main-jar', 'nputune-app.jar', '--main-class', 'com.nputune.MainKt',
     '--icon', "$root\app\src\main\resources\nputune.ico",

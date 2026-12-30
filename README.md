@@ -8,7 +8,7 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D4?logo=windows)
 ![Rust](https://img.shields.io/badge/Rust-core-B7410E?logo=rust&logoColor=white)
 ![Kotlin](https://img.shields.io/badge/UI-Compose%20Multiplatform%20%2B%20Miuix-7F52FF?logo=kotlin&logoColor=white)
-![Version](https://img.shields.io/badge/version-0.1.0-brightgreen)
+![Version](https://img.shields.io/badge/version-0.1.1-brightgreen)
 
 实时监控 NPU 利用率 / CPU 封装功耗（RAPL Package）/ 温度，用 **ONNX 小型 LSTM 策略模型 + Rust 在线微调** 在用户设定的区间内自动选择 1–5 档功耗策略，经 Windows 电源模式叠加层与进程 EcoQoS 落地。**单进程、无 Electron、无本地端口、数据全部保存在本机。**
 
@@ -39,7 +39,7 @@
 </table>
 </div>
 
-> 截图为真机（Windows 11，150% DPI，真实后端）运行画面：界面采用 CTFkit 1.1x 的「暮色暖光」设计语言（深蓝底 + 暖米色文字 + 琥珀金强调，侧栏导航与细描边卡片）。本机未运行 NPU 负载时 NPU 利用率显示 0%，NPU 专属功耗/频率无公开读数显示 N/A。
+> 截图为真机（Windows 11，150% DPI，真实后端）运行画面：界面采用 **CTFkit 最初版本（v1.8 经典 Miuix）**的设计语言 —— 纯黑背景、`#242424` 圆角卡片、白/浅灰文字与蓝色强调、彩色圆角徽标（PKG / P0 / P1 / DR）、居中标题顶栏与左侧 NavigationRail 导航。本机未运行 NPU 负载时 NPU 利用率显示 0%，NPU 专属功耗/频率无公开读数显示 N/A。
 
 ## ✨ 核心特性
 
@@ -50,15 +50,16 @@
   - **手动模式**：「功耗」页点击任意档位立即切到手动并生效，同时把这次选择作为个性化反馈样本交给在线模型。
 - **🧠 小模型 + 在线学习**：随包内置 7.5 KB 的 LSTM 骨干（10 维特征 → 16 维隐状态）+ Rust 实现的策略头；运行时只微调最后一层（SGD + 经验回放），权重持久化到本地。模型不可用/预热期自动回退规则启发式并告警。
 - **🛡 安全护栏**：温度墙硬保护（默认 80 °C，触顶强制 1 档并告警）、有负载时性能下限（默认 3 档）、智能区间夹紧、异常自动回退。
+- **🖥 不劫持显示设置**：为承载 Windows 电源模式叠加层临时切到“平衡”方案时，会把当前方案的屏幕亮度与关屏超时复制过去（退出时写回平衡方案原值），启动、切换档位与退出都不会改变屏幕亮度。
 - **🖥 系统托盘常驻**：关闭窗口默认最小化到托盘，可在设置改为直接退出；支持开机自启（`HKCU\...\Run`，无需管理员）；退出时**自动恢复**原始电源方案与叠加层。
-- **🎨 Miuix 界面**：Compose Multiplatform + `top.yukonga.miuix.kmp`（Miuix 的 Switch / Slider / RangeSlider 等组件）+ 自研「暮色暖光」设计系统（参考 CTFkit 1.1x）：左侧栏导航（总览 / 功耗 / 模型 / 设置）、细描边卡片、呼吸状态点；主题跟随系统 / 浅色 / 深色。
+- **🎨 Miuix 界面**：Compose Multiplatform + `top.yukonga.miuix.kmp`（Miuix 的 Switch / Slider / RangeSlider 等组件），界面语言对齐 **CTFkit 最初版本（v1.8）**：纯黑背景 + 深灰圆角卡片 + 彩色圆角徽标、居中标题顶栏 + 左侧四页导航（总览 / 功耗 / 模型 / 设置）、深色 / 浅色主题（可跟随系统）。
 - **🧩 通用插件框架**：统一清单（manifest）+ 生命周期（`tick` / `feedback` / `stop` / `command`）；首个插件 `npu.power`，在「设置 → 插件」卡片中展示能力与可控旋钮。
 - **📝 本地 JSONL 日志**：可选记录每次采样与决策（5 MB 轮转），面板内可查看最近日志与告警。
 - **📦 精简分发**：`jlink` 裁剪 JVM 运行时（75 MB），jpackage + WiX 生成 MSI 安装包（约 102 MB），支持自定义安装目录、每用户安装、开始菜单与桌面快捷方式。
 
 ## 📥 安装与运行
 
-1. 到 [Releases](../../releases/latest) 下载 **`NPUTune-0.1.0.msi`**。
+1. 到 [Releases](../../releases/latest) 下载 **`NPUTune-0.1.1.msi`**。
 2. 双击安装（按用户安装，无需管理员权限；安装向导中可**自选安装目录**），自动创建开始菜单与桌面快捷方式。
 3. 从开始菜单或桌面启动 **NPUTune**，窗口打开后即可看到实时数据；关闭窗口默认收进托盘，右键托盘图标可显示主面板或退出。
 
@@ -166,7 +167,7 @@ pwsh -File scripts\build.ps1
 **产物**：
 
 - `dist\app-image\NPUTune\NPUTune.exe`（免安装目录版）
-- `dist\NPUTune-0.1.0.msi`（安装包）
+- `dist\NPUTune-0.1.1.msi`（安装包）
 
 **开发期直接跑**：把 `app\build\libs\nputune-app.jar`、`nputune_core.dll`、`onnxruntime.dll` 放同一目录，设置 `NPUTUNE_ORT_DLL` 后 `java -jar nputune-app.jar`（或直接运行同目录的 `NPUTune.exe`）。
 
@@ -179,6 +180,7 @@ pwsh -File scripts\build.ps1
 | `scripts/JniSmoke.java`（真实 DLL） | **通过**：版本、真实后端、模型加载、手动档位、非法参数拒绝、智能模式、退出恢复 |
 | jpackage app-image 启动 | **通过**：窗口标题、实时数据、`source=model`、日志落盘 |
 | 新版界面（总览 / 功耗 / 模型 / 设置）真机截图与模拟后端验证 | **通过**：四页渲染、深/浅主题、手动/智能切换与模型概率图 |
+| 启动不改屏幕亮度（真机冒烟） | **通过**：原方案卓越性能亮度 30% / 关屏 3600s，切到平衡承载叠加层时活动方案保持 30% / 3600s（不跟随平衡方案默认 75%）；退出后恢复原方案，平衡方案原亮度 75% 与关屏 300s 写回 |
 | MSI 安装 → 启动 → 退出 → 卸载（自定义目录） | **通过**：静默安装到自定义目录；启动后真实后端日志写入 `package_power_w / cores_power_w / graphics_power_w / dram_power_w` 且 `source=model`，运行中切到平衡方案承载叠加层，正常关闭后恢复原「卓越性能」方案；卸载后目录与卸载项清理干净 |
 
 重新运行真机冒烟：设置 `NPUTUNE_ORT_DLL` 指向 `onnxruntime.dll` 后执行 `cargo test --release -- --ignored real_backend_smoke --nocapture`。

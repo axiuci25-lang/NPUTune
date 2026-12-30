@@ -239,6 +239,34 @@ extern "system" {
     fn PowerSetActiveScheme(user_root: *mut c_void, scheme: *const Guid) -> u32;
     fn PowerGetActiveScheme(user_root: *mut c_void, scheme: *mut *mut Guid) -> u32;
     fn PowerDuplicateScheme(root_key: *mut c_void, src: *const Guid, dst: *mut *mut Guid) -> u32;
+    fn PowerReadACValueIndex(
+        root_key: *mut c_void,
+        scheme: *const Guid,
+        subgroup: *const Guid,
+        setting: *const Guid,
+        out: *mut u32,
+    ) -> u32;
+    fn PowerReadDCValueIndex(
+        root_key: *mut c_void,
+        scheme: *const Guid,
+        subgroup: *const Guid,
+        setting: *const Guid,
+        out: *mut u32,
+    ) -> u32;
+    fn PowerWriteACValueIndex(
+        root_key: *mut c_void,
+        scheme: *const Guid,
+        subgroup: *const Guid,
+        setting: *const Guid,
+        value: u32,
+    ) -> u32;
+    fn PowerWriteDCValueIndex(
+        root_key: *mut c_void,
+        scheme: *const Guid,
+        subgroup: *const Guid,
+        setting: *const Guid,
+        value: u32,
+    ) -> u32;
 }
 
 /// 平衡电源方案（唯一支持 Windows 电源模式叠加层的基础方案）
@@ -248,6 +276,88 @@ const SCHEME_BALANCED: Guid = Guid {
     data3: 0x41f0,
     data4: [0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e],
 };
+
+/// 显示子系统（SUB_VIDEO）与需要跨方案保留的显示设置：
+/// 切到“平衡”承载叠加层时，Windows 会改用平衡方案自己的亮度/关屏超时，
+/// 导致每次启动屏幕亮度被改写；这里在切换前把当前方案的显示设置复制过去。
+const GUID_VIDEO_SUBGROUP: Guid = Guid {
+    data1: 0x7516_b95f,
+    data2: 0xf776,
+    data3: 0x4464,
+    data4: [0x8c, 0x53, 0x06, 0x16, 0x7f, 0x40, 0xcc, 0x99],
+};
+/// 显示器亮度（VIDEONORMALLEVEL，百分比）
+const GUID_VIDEO_BRIGHTNESS: Guid = Guid {
+    data1: 0xaded_5e82,
+    data2: 0xb909,
+    data3: 0x4619,
+    data4: [0x99, 0x49, 0xf5, 0xd7, 0x1d, 0xac, 0x0b, 0xcb],
+};
+/// 在此时间后关闭显示（VIDEOIDLE，秒）
+const GUID_VIDEO_IDLE: Guid = Guid {
+    data1: 0x3c0b_c021,
+    data2: 0xc8a8,
+    data3: 0x4e07,
+    data4: [0xa9, 0x73, 0x6b, 0x14, 0xcb, 0xcb, 0x2b, 0x7e],
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct DisplayPref {
+    setting: Guid,
+    ac: Option<u32>,
+    dc: Option<u32>,
+}
+
+fn read_display_pref(scheme: &Guid, setting: &Guid) -> DisplayPref {
+    let mut ac = 0u32;
+    let mut dc = 0u32;
+    let ac_ok = unsafe {
+        PowerReadACValueIndex(std::ptr::null_mut(), scheme, &GUID_VIDEO_SUBGROUP, setting, &mut ac) == 0
+    };
+    let dc_ok = unsafe {
+        PowerReadDCValueIndex(std::ptr::null_mut(), scheme, &GUID_VIDEO_SUBGROUP, setting, &mut dc) == 0
+    };
+    DisplayPref {
+        setting: *setting,
+        ac: ac_ok.then_some(ac),
+        dc: dc_ok.then_some(dc),
+    }
+}
+
+fn read_display_prefs(scheme: &Guid) -> Vec<DisplayPref> {
+    [GUID_VIDEO_BRIGHTNESS, GUID_VIDEO_IDLE]
+        .iter()
+        .map(|s| read_display_pref(scheme, s))
+        .filter(|p| p.ac.is_some() || p.dc.is_some())
+        .collect()
+}
+
+fn write_display_prefs(scheme: &Guid, prefs: &[DisplayPref]) {
+    for pref in prefs {
+        if let Some(ac) = pref.ac {
+            unsafe {
+                PowerWriteACValueIndex(
+                    std::ptr::null_mut(),
+                    scheme,
+                    &GUID_VIDEO_SUBGROUP,
+                    &pref.setting,
+                    ac,
+                );
+            }
+        }
+        if let Some(dc) = pref.dc {
+            unsafe {
+                PowerWriteDCValueIndex(
+                    std::ptr::null_mut(),
+                    scheme,
+                    &GUID_VIDEO_SUBGROUP,
+                    &pref.setting,
+                    dc,
+                );
+            }
+        }
+    }
+}
 /// “卓越性能”内置模板（系统切走后可能删除其副本，用于恢复时重建）
 const GUID_ULTIMATE_TEMPLATE: Guid = Guid {
     data1: 0xe9a4_2b02,
@@ -352,6 +462,8 @@ pub struct WindowsBackend {
     original_overlay: Option<Guid>,
     original_scheme: Option<Guid>,
     scheme_overridden: bool,
+    /// 临时切到“平衡”前保存的平衡方案原始显示设置（亮度/关屏超时），restore 时写回
+    saved_balanced_display: Option<Vec<DisplayPref>>,
     throttled: HashSet<u32>,
     last_active_pids: Vec<u32>,
     last_sample_ts: u64,
@@ -398,6 +510,7 @@ impl WindowsBackend {
             original_overlay,
             original_scheme,
             scheme_overridden: false,
+            saved_balanced_display: None,
             throttled: HashSet::new(),
             last_active_pids: Vec::new(),
             last_sample_ts: 0,
@@ -579,7 +692,7 @@ impl Backend for WindowsBackend {
             notes.push("温度为 Windows 热区计数器读数，并非 NPU 专用温度".into());
         }
         if self.scheme_overridden {
-            notes.push("为使功耗档位生效，已临时把基础电源方案切到“平衡”承载叠加层；退出后自动恢复原方案".into());
+            notes.push("为使功耗档位生效，已临时把基础电源方案切到“平衡”承载叠加层（沿用当前屏幕亮度/关屏时间，不改变显示设置）；退出后自动恢复原方案".into());
         }
 
         Ok(Sample {
@@ -612,10 +725,22 @@ impl Backend for WindowsBackend {
         let current_scheme = unsafe { get_active_scheme() };
         match current_scheme {
             Some(cur) if cur != SCHEME_BALANCED => {
+                // 切换基础方案会连带使用目标方案自己的显示器亮度与关屏超时：
+                // 先把用户当前方案的显示设置复制到“平衡”方案，并暂存平衡方案原值，退出时写回。
+                let user_display = read_display_prefs(&cur);
+                let balanced_display = read_display_prefs(&SCHEME_BALANCED);
+                if !user_display.is_empty() {
+                    write_display_prefs(&SCHEME_BALANCED, &user_display);
+                }
                 let st = unsafe { PowerSetActiveScheme(std::ptr::null_mut(), &SCHEME_BALANCED) };
                 if st == 0 {
                     self.scheme_overridden = true;
+                    self.saved_balanced_display = Some(balanced_display);
                 } else {
+                    // 切换失败：把刚改写的平衡方案显示设置恢复原样
+                    if !balanced_display.is_empty() {
+                        write_display_prefs(&SCHEME_BALANCED, &balanced_display);
+                    }
                     scheme_ok = false;
                     errs.push(format!("切换到平衡基础电源方案失败 (status=0x{st:08X})"));
                 }
@@ -699,6 +824,14 @@ impl Backend for WindowsBackend {
                 }
             }
             self.scheme_overridden = false;
+        }
+
+        // 3) 已切回原方案后，把“平衡”方案自己的显示设置（亮度/关屏超时）写回原值；
+        //    此时平衡方案非活动方案，写回不会造成屏幕亮度跳变。
+        if let Some(saved) = self.saved_balanced_display.take() {
+            if !saved.is_empty() {
+                write_display_prefs(&SCHEME_BALANCED, &saved);
+            }
         }
 
         let pids: Vec<u32> = self.throttled.iter().copied().collect();
@@ -797,6 +930,10 @@ mod real_tests {
         let orig = b.original_overlay.expect("应能读取原始 overlay");
         let orig_scheme = b.original_scheme.expect("应能读取原始电源方案");
         println!("ORIG overlay {:?} ({}) scheme {:?} ({})", orig, guid_name(&orig), orig_scheme, guid_name(&orig_scheme));
+        let orig_bright = read_display_pref(&orig_scheme, &GUID_VIDEO_BRIGHTNESS);
+        let orig_idle = read_display_pref(&orig_scheme, &GUID_VIDEO_IDLE);
+        let balanced_before = read_display_prefs(&SCHEME_BALANCED);
+        println!("ORIG display {:?} {:?}", orig_bright, orig_idle);
 
         let a1 = Action::from_level(1);
         b.apply(&a1).expect("apply level1");
@@ -806,6 +943,13 @@ mod real_tests {
         println!("AFTER apply(1) scheme {} overlay {:?} ({})", guid_name(&cur_scheme), cur, guid_name(&cur));
         assert_eq!(cur_scheme, SCHEME_BALANCED, "叠加层需要平衡基础方案承载");
         assert_eq!(cur, GUID_BEST_POWER_EFFICIENCY);
+        let active_bright = read_display_pref(&cur_scheme, &GUID_VIDEO_BRIGHTNESS);
+        let active_idle = read_display_pref(&cur_scheme, &GUID_VIDEO_IDLE);
+        println!("AFTER apply(1) active display {:?} {:?}", active_bright, active_idle);
+        assert_eq!(active_bright.ac, orig_bright.ac, "切换基础方案后屏幕亮度（AC）不得变化");
+        assert_eq!(active_bright.dc, orig_bright.dc, "切换基础方案后屏幕亮度（DC）不得变化");
+        assert_eq!(active_idle.ac, orig_idle.ac, "切换基础方案后关屏超时（AC）不得变化");
+        assert_eq!(active_idle.dc, orig_idle.dc, "切换基础方案后关屏超时（DC）不得变化");
 
         let a5 = Action::from_level(5);
         b.apply(&a5).expect("apply level5");
@@ -824,5 +968,15 @@ mod real_tests {
         );
         assert_eq!(after_scheme, orig_scheme, "restore 后必须回到原始基础电源方案");
         assert_eq!(after, orig, "restore 后必须回到原始 overlay");
+        assert_eq!(
+            read_display_pref(&after_scheme, &GUID_VIDEO_BRIGHTNESS).ac,
+            orig_bright.ac,
+            "restore 后原方案屏幕亮度不得变化"
+        );
+        assert_eq!(
+            read_display_prefs(&SCHEME_BALANCED),
+            balanced_before,
+            "restore 后必须把平衡方案的原始显示设置写回"
+        );
     }
 }

@@ -6,7 +6,7 @@ NPUTune 是一个 Windows 托盘常驻的 **Intel NPU 功耗调节面板**：Rus
 ┌──────────────────────────── NPUTune.exe (jpackage 启动器) ────────────────────────────┐
 │  JVM：Compose Desktop + Miuix（app/src/main/kotlin/com/nputune）                        │
 │   Main.kt     托盘图标/菜单、窗口、主题(跟随系统)、复用 CoreClient                         │
-│   ui/App.kt   左侧栏四页：总览 / 功耗 / 模型 / 设置（插件与告警），暮色暖光设计系统  │
+│   ui/App.kt   左侧栏四页：总览 / 功耗 / 模型 / 设置（插件与告警），CTFkit 经典 Miuix 设计系统 │
 │        │  JNI 同进程调用（NativeBridge）                                                │
 │        ▼                                                                                │
 │  nputune_core.dll（Rust，rust/crates/nputune-core）                                      │
@@ -53,7 +53,7 @@ pub trait Plugin: Send {
 
 `npu.power` 清单（快照中的 `plugins[]`）：
 
-- **id** `npu.power`，**name** `NPU 功耗面板`，**version** `0.1.0`
+- **id** `npu.power`，**name** `NPU 功耗面板`，**version** `0.1.1`
 - **capabilities**：`telemetry:npu_util` `telemetry:package_power` `telemetry:temperature` `control:power_overlay` `control:process_ecoqos` `policy:heuristic` `policy:onnx_lstm_online`
 - **knobs**：Windows 电源模式叠加层（节能/平衡/性能）；NPU 活跃进程效率模式（EcoQoS）
 

@@ -99,8 +99,9 @@ import top.yukonga.miuix.kmp.theme.ThemeController
 import java.util.Locale
 
 // ============================================================================
-// 设计系统：沿用 CTFkit 1.1x 的「暮色暖光」语言
-//   深蓝夜空底 + 暖米色文字 + 琥珀金强调；细描边卡片、侧栏导航、克制动效。
+// 设计系统：沿用 CTFkit 最初版本（v1.8 经典 Miuix）的界面语言
+//   纯黑背景 + #242424 圆角卡片 + 白/浅灰文字 + 蓝色强调
+//   + 彩色方向徽标 + 居中顶栏 + 左侧 NavigationRail 导航。
 // ============================================================================
 
 data class Palette(
@@ -124,38 +125,38 @@ data class Palette(
 
 val DarkPalette = Palette(
     dark = true,
-    bg = Color(0xFF080C12),
-    bgElevated = Color(0xFF0B1018),
-    surface = Color(0xFF10151E),
-    surfaceHover = Color(0xFF141A25),
-    surfaceHigh = Color(0xFF1A212E),
-    text = Color(0xFFF4EEE2),
-    subText = Color(0xFFA19F96),
-    placeholder = Color(0xFF6B6D68),
-    accent = Color(0xFFF2B36B),
-    accent2 = Color(0xFF9BC4A0),
-    selectedBg = Color(0xFF221B14),
-    cardBorder = Color(0xFF1D2530),
-    success = Color(0xFF97C49D),
-    warning = Color(0xFFFFDA83),
-    danger = Color(0xFFE58B7A),
+    bg = Color(0xFF000000),
+    bgElevated = Color(0xFF000000),
+    surface = Color(0xFF242424),
+    surfaceHover = Color(0xFF2E2E2E),
+    surfaceHigh = Color(0xFF2B2B2B),
+    text = Color(0xFFECEEF1),
+    subText = Color(0xFFB4BAC3),
+    placeholder = Color(0xFF7C828C),
+    accent = Color(0xFF8AB4F8),
+    accent2 = Color(0xFF9ECE6A),
+    selectedBg = Color(0xFF1E2530),
+    cardBorder = Color(0xFF3B414B),
+    success = Color(0xFF3FB68B),
+    warning = Color(0xFFE3B341),
+    danger = Color(0xFFFF7B72),
 )
 
 val LightPalette = Palette(
     dark = false,
-    bg = Color(0xFFF5F4F0),
-    bgElevated = Color(0xFFEFEDE6),
-    surface = Color(0xFFFDFCFA),
-    surfaceHover = Color(0xFFF7F5F0),
-    surfaceHigh = Color(0xFFEFECE4),
-    text = Color(0xFF1D1D1F),
-    subText = Color(0xFF6E6A63),
-    placeholder = Color(0xFF99958C),
-    accent = Color(0xFFB8652A),
-    accent2 = Color(0xFF557A5E),
-    selectedBg = Color(0xFFF1E6D9),
-    cardBorder = Color(0xFFE3DED3),
-    success = Color(0xFF3F7A52),
+    bg = Color(0xFFF5F6F8),
+    bgElevated = Color(0xFFF5F6F8),
+    surface = Color(0xFFFFFFFF),
+    surfaceHover = Color(0xFFF0F2F5),
+    surfaceHigh = Color(0xFFF0F2F5),
+    text = Color(0xFF1A1C20),
+    subText = Color(0xFF525862),
+    placeholder = Color(0xFF878D97),
+    accent = Color(0xFF2F6FED),
+    accent2 = Color(0xFF4C7A34),
+    selectedBg = Color(0xFFE6EEFD),
+    cardBorder = Color(0xFFC2C8D2),
+    success = Color(0xFF2F8F6E),
     warning = Color(0xFFB7791F),
     danger = Color(0xFFC0453A),
 )
@@ -194,45 +195,11 @@ private fun fmt(v: Double?, digits: Int = 1): String =
 // 基础组件（细描边卡片、按钮、标签、状态点）
 // ============================================================================
 
-/** 全屏背景：暮色深蓝底 + 极淡暖光晕（右上琥珀、左下鼠尾草），缓慢呼吸。 */
+/** 全屏背景：与 CTFkit 经典版一致，使用纯色底（深色 #000000 / 浅色 #F5F6F8）。 */
 @Composable
 private fun AppBackground(content: @Composable () -> Unit) {
     val p = LocalPalette.current
-    val ambient = rememberInfiniteTransition(label = "ambient")
-    val drift by ambient.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(9000, easing = FastOutSlowInEasing), RepeatMode.Reverse),
-        label = "ambientDrift",
-    )
-    val glowAlpha = 0.82f + 0.18f * drift
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    listOf(p.bg, if (p.dark) Color(0xFF070B11) else Color(0xFFF2F0EB))
-                )
-            )
-    ) {
-        Canvas(Modifier.fillMaxSize()) {
-            drawRect(
-                Brush.radialGradient(
-                    colors = listOf(p.accent.copy(alpha = (if (p.dark) 0.075f else 0.05f) * glowAlpha), Color.Transparent),
-                    center = Offset(size.width * (0.62f + 0.025f * (drift - 0.5f)), size.height * (-0.10f + 0.02f * (drift - 0.5f))),
-                    radius = size.width * 0.62f,
-                )
-            )
-            drawRect(
-                Brush.radialGradient(
-                    colors = listOf(p.accent2.copy(alpha = (if (p.dark) 0.035f else 0.03f) * (1.64f - glowAlpha)), Color.Transparent),
-                    center = Offset(size.width * (0.08f - 0.02f * (drift - 0.5f)), size.height * (1.08f - 0.015f * (drift - 0.5f))),
-                    radius = size.width * 0.5f,
-                )
-            )
-        }
-        content()
-    }
+    Box(Modifier.fillMaxSize().background(p.bg)) { content() }
 }
 
 @Composable
@@ -263,23 +230,44 @@ private fun Txt(
     )
 }
 
+/** CTFkit 经典卡片：16dp 圆角 + #242424 深灰底，无描边。 */
 @Composable
 private fun TechCard(
     modifier: Modifier = Modifier,
-    padding: PaddingValues = PaddingValues(20.dp),
+    padding: PaddingValues = PaddingValues(18.dp),
     borderAccent: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val p = LocalPalette.current
-    val shape = RoundedCornerShape(14.dp)
     Column(
         modifier = modifier
-            .clip(shape)
+            .clip(RoundedCornerShape(16.dp))
             .background(p.surface)
-            .border(1.dp, if (borderAccent) p.accent.copy(alpha = 0.28f) else p.cardBorder, shape)
             .padding(padding),
         content = content,
     )
+}
+
+/** CTFkit 方向徽标式圆角方块：20% 同色底 + 1.5dp 彩边 + 粗体缩写。 */
+@Composable
+private fun ColorBadge(text: String, color: Color, size: Dp = 38.dp) {
+    val shape = RoundedCornerShape(10.dp)
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(shape)
+            .background(color.copy(alpha = 0.20f))
+            .border(1.5.dp, color, shape),
+        contentAlignment = Alignment.Center,
+    ) {
+        Txt(
+            text = text,
+            color = color,
+            size = if (text.length >= 3) (size.value * 0.26f).toInt() else (size.value * 0.34f).toInt(),
+            weight = FontWeight.Bold,
+            maxLines = 1,
+        )
+    }
 }
 
 enum class UiButtonKind { Primary, Secondary, Ghost, Danger }
@@ -298,46 +286,35 @@ private fun UiButton(
     val hovered by interaction.collectIsHoveredAsState()
     val pressed by interaction.collectIsPressedAsState()
     val pressScale by animateFloatAsState(
-        targetValue = if (pressed && enabled) 0.955f else 1f,
-        animationSpec = spring(dampingRatio = 0.45f, stiffness = Spring.StiffnessMediumLow),
+        targetValue = if (pressed && enabled) 0.97f else 1f,
+        animationSpec = spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessMediumLow),
         label = "btnPress",
     )
-    val shape = RoundedCornerShape(if (compact) 8.dp else 10.dp)
-    val alpha by animateFloatAsState(if (enabled) 1f else 0.4f, tween(160), label = "btnAlpha")
-    val primaryHover = if (p.dark) Color(0xFFFFC584) else Color(0xFFA0561F)
+    val shape = RoundedCornerShape(if (compact) 10.dp else 12.dp)
+    val alpha by animateFloatAsState(if (enabled) 1f else 0.4f, tween(140), label = "btnAlpha")
     val baseBg by animateColorAsState(
         when (kind) {
-            UiButtonKind.Primary -> if (hovered) primaryHover else p.accent
-            UiButtonKind.Secondary -> if (hovered) p.surfaceHover else Color.Transparent
-            UiButtonKind.Ghost -> if (hovered) p.surfaceHover else Color.Transparent
-            UiButtonKind.Danger -> if (hovered) p.danger.copy(alpha = 0.18f) else p.danger.copy(alpha = 0.10f)
+            UiButtonKind.Primary -> if (hovered) p.accent.copy(alpha = 0.88f) else p.accent
+            UiButtonKind.Secondary -> if (hovered) p.surfaceHover else p.surfaceHigh
+            UiButtonKind.Ghost -> if (hovered) p.surfaceHigh else Color.Transparent
+            UiButtonKind.Danger -> if (hovered) p.danger.copy(alpha = 0.22f) else p.danger.copy(alpha = 0.14f)
         },
-        tween(160),
+        tween(140),
         label = "btnBg",
     )
-    val borderColor by animateColorAsState(
-        when (kind) {
-            UiButtonKind.Secondary -> if (hovered) p.accent.copy(alpha = 0.40f) else p.cardBorder
-            UiButtonKind.Danger -> p.danger.copy(alpha = 0.32f)
-            else -> Color.Transparent
-        },
-        tween(160),
-        label = "btnBorder",
-    )
     val textColor = when (kind) {
-        UiButtonKind.Primary -> if (p.dark) Color(0xFF1B140C) else Color(0xFFFFFBF5)
+        UiButtonKind.Primary -> if (p.dark) Color(0xFF08111F) else Color.White
         UiButtonKind.Secondary -> p.text
         UiButtonKind.Ghost -> if (hovered) p.text else p.subText
         UiButtonKind.Danger -> p.danger
     }
-    val hPad = if (compact) 11.dp else 17.dp
-    val vPad = if (compact) 6.dp else 10.dp
+    val hPad = if (compact) 13.dp else 18.dp
+    val vPad = if (compact) 7.dp else 10.dp
     Box(
         modifier = modifier
             .graphicsLayer { this.alpha = alpha; scaleX = pressScale; scaleY = pressScale }
             .clip(shape)
             .background(baseBg)
-            .border(1.dp, borderColor, shape)
             .clickable(interactionSource = interaction, indication = null, enabled = enabled, onClick = onClick)
             .padding(horizontal = hPad, vertical = vPad),
         contentAlignment = Alignment.Center,
@@ -345,9 +322,8 @@ private fun UiButton(
         Txt(
             text = text,
             color = textColor,
-            size = if (compact) 12 else 13,
-            weight = if (kind == UiButtonKind.Primary) FontWeight.SemiBold else FontWeight.Medium,
-            letterSpacing = 0.2f,
+            size = if (compact) 13 else 14,
+            weight = FontWeight.Medium,
             maxLines = 1,
         )
     }
@@ -355,15 +331,15 @@ private fun UiButton(
 
 @Composable
 private fun Pill(text: String, color: Color = LocalPalette.current.accent, modifier: Modifier = Modifier) {
-    val shape = RoundedCornerShape(999.dp)
+    val shape = RoundedCornerShape(8.dp)
     Box(
         modifier = modifier
             .clip(shape)
-            .background(color.copy(alpha = 0.10f))
+            .background(color.copy(alpha = 0.16f))
             .padding(horizontal = 8.dp, vertical = 3.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Txt(text, color = color, size = 10, weight = FontWeight.SemiBold, letterSpacing = 0.4f, maxLines = 1)
+        Txt(text, color = color, size = 11, weight = FontWeight.Medium, maxLines = 1)
     }
 }
 
@@ -377,10 +353,10 @@ private fun SectionHeader(
     val p = LocalPalette.current
     Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Txt(title, color = p.text, size = 18, weight = FontWeight.SemiBold, letterSpacing = 0.3f)
+            Txt(title, color = p.text, size = 17, weight = FontWeight.SemiBold)
             if (subtitle.isNotBlank()) {
                 Spacer(Modifier.height(4.dp))
-                Txt(subtitle, color = p.subText, size = 12, letterSpacing = 0.2f)
+                Txt(subtitle, color = p.subText, size = 13, lineHeight = 19.sp)
             }
         }
         if (trailing != null) trailing()
@@ -391,9 +367,7 @@ private fun SectionHeader(
 private fun PageHeader(eyebrow: String, title: String, subtitle: String) {
     val p = LocalPalette.current
     Column(Modifier.fillMaxWidth()) {
-        Txt(eyebrow.uppercase(), color = p.accent, size = 10, weight = FontWeight.SemiBold, letterSpacing = 1.8f)
-        Spacer(Modifier.height(8.dp))
-        Txt(title, color = p.text, size = 28, weight = FontWeight.SemiBold, letterSpacing = -0.2f)
+        Txt(title, color = p.text, size = 24, weight = FontWeight.SemiBold)
         Spacer(Modifier.height(6.dp))
         Txt(subtitle, color = p.subText, size = 13, lineHeight = 20.sp)
     }
@@ -422,32 +396,33 @@ private fun StatusChip(text: String, color: Color, pulse: Boolean = false) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         if (pulse) PulseDot(color, size = 5.dp) else Box(Modifier.size(5.dp).clip(RoundedCornerShape(999.dp)).background(color))
         Spacer(Modifier.width(6.dp))
-        Txt(text, color = p.subText, size = 11, letterSpacing = 0.2f, maxLines = 1)
+        Txt(text, color = p.subText, size = 12, maxLines = 1)
     }
 }
 
-/** 横向进度条：琥珀→暖金渐变，宽度缓动。 */
+/** 横向进度条：纯色填充，与 CTFkit 经典版的克制色块一致。 */
 @Composable
-private fun ProgressBar(fraction: Float, modifier: Modifier = Modifier, height: Dp = 5.dp, color: Color? = null) {
+private fun ProgressBar(fraction: Float, modifier: Modifier = Modifier, height: Dp = 6.dp, color: Color? = null) {
     val p = LocalPalette.current
-    val f by animateFloatAsState(fraction.coerceIn(0f, 1f), tween(650, easing = FastOutSlowInEasing), label = "barFill")
-    Box(modifier.fillMaxWidth().height(height).clip(RoundedCornerShape(999.dp)).background(p.cardBorder.copy(alpha = 0.7f))) {
+    val f by animateFloatAsState(fraction.coerceIn(0f, 1f), tween(500), label = "barFill")
+    val fill = color ?: p.accent
+    Box(
+        modifier.fillMaxWidth().height(height).clip(RoundedCornerShape(999.dp))
+            .background(if (p.dark) Color(0xFF3A3A3A) else Color(0xFFE3E6EB))
+    ) {
         if (f > 0f) {
             Box(
                 Modifier
                     .fillMaxHeight()
                     .fillMaxWidth(f)
                     .clip(RoundedCornerShape(999.dp))
-                    .background(
-                        if (color != null) Brush.horizontalGradient(listOf(color, color.copy(alpha = 0.75f)))
-                        else Brush.horizontalGradient(listOf(p.accent, p.warning))
-                    )
+                    .background(fill)
             )
         }
     }
 }
 
-/** 统计条里的单格：彩色小点 + 标签 + 大数字 + 单位/提示。 */
+/** 统计条里的单格：小色点 + 标签 + 大数字 + 单位/提示。 */
 @Composable
 private fun StatCell(
     label: String,
@@ -458,38 +433,38 @@ private fun StatCell(
     modifier: Modifier = Modifier,
 ) {
     val p = LocalPalette.current
-    Column(modifier.padding(horizontal = 20.dp, vertical = 16.dp)) {
+    Column(modifier.padding(horizontal = 18.dp, vertical = 15.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(5.dp).clip(RoundedCornerShape(999.dp)).background(color))
-            Spacer(Modifier.width(7.dp))
-            Txt(label, color = p.subText, size = 12, letterSpacing = 0.3f)
+            Box(Modifier.size(7.dp).clip(RoundedCornerShape(2.dp)).background(color))
+            Spacer(Modifier.width(8.dp))
+            Txt(label, color = p.subText, size = 13)
         }
         Spacer(Modifier.height(8.dp))
         Row(verticalAlignment = Alignment.Bottom) {
-            Txt(value, color = p.text, size = 28, weight = FontWeight.SemiBold, letterSpacing = -0.4f, maxLines = 1)
+            Txt(value, color = p.text, size = 26, weight = FontWeight.SemiBold, maxLines = 1)
             Spacer(Modifier.width(5.dp))
-            Txt(unit, color = p.placeholder, size = 11, modifier = Modifier.padding(bottom = 5.dp), maxLines = 1)
+            Txt(unit, color = p.placeholder, size = 12, modifier = Modifier.padding(bottom = 4.dp), maxLines = 1)
         }
         Spacer(Modifier.height(4.dp))
-        Txt(hint, color = p.subText.copy(alpha = 0.8f), size = 11, maxLines = 1)
+        Txt(hint, color = p.subText, size = 12, maxLines = 1)
     }
 }
 
 @Composable
 private fun AccentSliderColors() = SliderDefaults.sliderColors(
     foregroundColor = LocalPalette.current.accent,
-    backgroundColor = LocalPalette.current.cardBorder.copy(alpha = 0.75f),
-    thumbColor = LocalPalette.current.text,
+    backgroundColor = if (LocalPalette.current.dark) Color(0xFF454545) else Color(0xFFD9DEE6),
+    thumbColor = Color.White,
     keyPointColor = LocalPalette.current.accent,
-    keyPointForegroundColor = LocalPalette.current.bg,
+    keyPointForegroundColor = Color.White,
 )
 
 @Composable
 private fun AccentSwitchColors() = SwitchDefaults.switchColors(
-    checkedThumbColor = if (LocalPalette.current.dark) Color(0xFF1B140C) else Color(0xFFFFFBF5),
-    uncheckedThumbColor = LocalPalette.current.subText,
+    checkedThumbColor = Color.White,
+    uncheckedThumbColor = Color.White.copy(alpha = 0.92f),
     checkedTrackColor = LocalPalette.current.accent,
-    uncheckedTrackColor = LocalPalette.current.surfaceHigh,
+    uncheckedTrackColor = if (LocalPalette.current.dark) Color(0xFF555A62) else Color(0xFFB8BEC8),
 )
 
 // ============================================================================
@@ -576,51 +551,48 @@ fun NpuTuneApp(exePath: String, dataDir: String) {
             }
             val s = snap
             AppBackground {
-                Row(Modifier.fillMaxSize()) {
-                    AppSidebar(tab = tab, onSelect = { tab = it }, snap = s)
-                    Column(Modifier.weight(1f).fillMaxHeight()) {
-                        AppTopBar(tab = tab, snap = s)
-                        Box(Modifier.weight(1f).fillMaxWidth().padding(start = 30.dp, end = 30.dp, bottom = 18.dp)) {
+                Column(Modifier.fillMaxSize()) {
+                    AppTopBar(s)
+                    Row(Modifier.weight(1f).fillMaxWidth()) {
+                        AppSidebar(tab = tab, onSelect = { tab = it })
+                        Column(Modifier.weight(1f).fillMaxHeight().padding(start = 24.dp, end = 24.dp, bottom = 16.dp)) {
                             if (s == null) {
                                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                     Txt("正在连接 Rust 核心…", color = palette.subText, size = 14)
                                 }
                             } else {
-                                Column(Modifier.fillMaxSize()) {
-                                    if (errorText != null) {
-                                        Box(
-                                            Modifier
-                                                .fillMaxWidth()
-                                                .padding(bottom = 12.dp)
-                                                .clip(RoundedCornerShape(10.dp))
-                                                .background(palette.danger.copy(alpha = 0.10f))
-                                                .border(1.dp, palette.danger.copy(alpha = 0.32f), RoundedCornerShape(10.dp))
-                                                .padding(horizontal = 14.dp, vertical = 9.dp)
-                                        ) {
-                                            Txt("操作失败：$errorText", color = palette.danger, size = 12)
-                                        }
-                                    }
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .verticalScroll(rememberScrollState())
-                                            .padding(top = 4.dp, end = 4.dp, bottom = 8.dp),
-                                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                                if (errorText != null) {
+                                    Box(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .padding(bottom = 12.dp)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(palette.danger.copy(alpha = 0.16f))
+                                            .padding(horizontal = 14.dp, vertical = 10.dp)
                                     ) {
-                                        if (s["error"] != null) {
-                                            TechCard(borderAccent = true) {
-                                                Txt("核心错误：${s["error"].toString()}", color = palette.danger, size = 14)
-                                            }
-                                        } else {
-                                            when (tab) {
-                                                Tab.Overview -> OverviewPage(s, history, exePath, dataDir, onSend = ::send)
-                                                Tab.Power -> PowerPage(s, onSend = ::send)
-                                                Tab.Model -> ModelPage(s, onSend = ::send)
-                                                Tab.Settings -> SettingsPage(s, onSend = ::send)
-                                            }
-                                        }
-                                        Spacer(Modifier.height(4.dp))
+                                        Txt("操作失败：$errorText", color = palette.danger, size = 13)
                                     }
+                                }
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .verticalScroll(rememberScrollState())
+                                        .padding(end = 4.dp, bottom = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                                ) {
+                                    if (s["error"] != null) {
+                                        TechCard {
+                                            Txt("核心错误：${s["error"].toString()}", color = palette.danger, size = 14)
+                                        }
+                                    } else {
+                                        when (tab) {
+                                            Tab.Overview -> OverviewPage(s, history, exePath, dataDir, onSend = ::send)
+                                            Tab.Power -> PowerPage(s, onSend = ::send)
+                                            Tab.Model -> ModelPage(s, onSend = ::send)
+                                            Tab.Settings -> SettingsPage(s, onSend = ::send)
+                                        }
+                                    }
+                                    Spacer(Modifier.height(4.dp))
                                 }
                             }
                         }
@@ -631,199 +603,158 @@ fun NpuTuneApp(exePath: String, dataDir: String) {
     }
 }
 
+/** 居中顶栏：与 CTFkit 经典版一致 —— 标题 + 灰色副标题，无额外控件。 */
 @Composable
-private fun AppSidebar(tab: Tab, onSelect: (Tab) -> Unit, snap: JsonObject?) {
+private fun AppTopBar(snap: JsonObject?) {
     val p = LocalPalette.current
-    val backend = snap?.str("backend", "") ?: ""
-    val healthy = snap != null && snap["error"] == null
-    val npuPresent = snap?.objOrNull("npu")?.bool("present") ?: false
-    Row(Modifier.width(216.dp).fillMaxHeight().background(p.bgElevated.copy(alpha = 0.55f))) {
-        Column(Modifier.weight(1f).fillMaxHeight().padding(horizontal = 16.dp, vertical = 22.dp)) {
-            // 品牌：琥珀菱形标记 + 字标
-            Row(Modifier.padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    Modifier.size(9.dp).graphicsLayer { rotationZ = 45f }.clip(RoundedCornerShape(2.dp)).background(p.accent)
-                )
-                Spacer(Modifier.width(12.dp))
-                Column {
-                    Txt("NPUTune", color = p.text, size = 19, weight = FontWeight.SemiBold, letterSpacing = 0.5f)
-                    Spacer(Modifier.height(1.dp))
-                    Txt("NPU POWER TUNING", color = p.placeholder, size = 8, weight = FontWeight.Medium, letterSpacing = 1.6f)
-                }
-            }
-            Spacer(Modifier.height(30.dp))
-            Txt(
-                "WORKSPACE",
-                color = p.placeholder,
-                size = 9,
-                weight = FontWeight.Medium,
-                letterSpacing = 1.7f,
-                modifier = Modifier.padding(start = 11.dp, bottom = 8.dp),
-            )
-            Tab.entries.forEach { t ->
-                SidebarNavItem(t, selected = tab == t) { onSelect(t) }
-                Spacer(Modifier.height(2.dp))
-            }
-            Spacer(Modifier.weight(1f))
-            Box(Modifier.fillMaxWidth().height(1.dp).background(p.cardBorder.copy(alpha = 0.7f)))
-            Spacer(Modifier.height(14.dp))
-            Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (healthy) PulseDot(p.success, size = 5.dp)
-                else Box(Modifier.size(5.dp).clip(RoundedCornerShape(999.dp)).background(p.danger))
-                Spacer(Modifier.width(8.dp))
-                Txt(if (healthy) "Rust 核心在线" else "核心未连接", color = p.subText, size = 12)
-                Spacer(Modifier.weight(1f))
-                Txt("v${snap?.str("version", "0.1.0") ?: "0.1.0"}", color = p.placeholder, size = 10, letterSpacing = 0.4f)
-            }
-            Spacer(Modifier.height(7.dp))
-            Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    Modifier.size(5.dp).clip(RoundedCornerShape(999.dp))
-                        .background(if (npuPresent) p.accent2 else p.placeholder.copy(alpha = 0.6f))
-                )
-                Spacer(Modifier.width(8.dp))
-                Txt(
-                    when {
-                        npuPresent -> "Intel NPU 已就绪"
-                        backend == "mock" -> "模拟后端运行中"
-                        else -> "未检测到 NPU"
-                    },
-                    color = p.subText.copy(alpha = 0.85f),
-                    size = 12,
-                )
-            }
-            Spacer(Modifier.height(16.dp))
-            Txt("© 2026 axiuci · MITNC", color = p.placeholder.copy(alpha = 0.75f), size = 10, modifier = Modifier.padding(start = 4.dp))
-        }
-        Box(Modifier.width(1.dp).fillMaxHeight().background(p.cardBorder.copy(alpha = 0.55f)))
+    val version = snap?.str("version", "0.1.1") ?: "0.1.1"
+    Column(
+        Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Txt("NPUTune", color = p.text, size = 24, weight = FontWeight.SemiBold)
+        Spacer(Modifier.height(4.dp))
+        Txt("Intel NPU 功耗调控 · Compose Multiplatform + Miuix · v$version", color = p.subText, size = 12)
     }
 }
 
+@Composable
+private fun AppSidebar(tab: Tab, onSelect: (Tab) -> Unit) {
+    val p = LocalPalette.current
+    Column(
+        Modifier.width(228.dp).fillMaxHeight().padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Tab.entries.forEach { t ->
+            SidebarNavItem(t, selected = tab == t) { onSelect(t) }
+        }
+    }
+}
+
+/** 左侧 NavigationRail 导航项：选中项为 #242424 圆角胶囊，图标与文字均为白色。 */
 @Composable
 private fun SidebarNavItem(tab: Tab, selected: Boolean, onClick: () -> Unit) {
     val p = LocalPalette.current
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
     val pressed by interaction.collectIsPressedAsState()
-    val shape = RoundedCornerShape(9.dp)
+    val shape = RoundedCornerShape(18.dp)
     val bg by animateColorAsState(
         when {
-            selected -> p.selectedBg
-            hovered -> p.surfaceHover.copy(alpha = 0.75f)
+            selected -> p.surface
+            hovered -> p.surface.copy(alpha = 0.55f)
             else -> Color.Transparent
         },
-        tween(180),
+        tween(140),
         label = "navBg",
     )
-    val shift by animateDpAsState(if (hovered && !selected) 2.dp else 0.dp, tween(160, easing = FastOutSlowInEasing), label = "navShift")
     val pressScale by animateFloatAsState(
-        targetValue = if (pressed) 0.975f else 1f,
-        animationSpec = spring(dampingRatio = 0.48f, stiffness = Spring.StiffnessMediumLow),
+        targetValue = if (pressed) 0.98f else 1f,
+        animationSpec = spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessMediumLow),
         label = "navPress",
     )
-    val labelColor by animateColorAsState(if (selected || hovered) p.text else p.subText, tween(160), label = "navLabel")
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .offset(x = shift)
             .graphicsLayer { scaleX = pressScale; scaleY = pressScale }
             .clip(shape)
             .background(bg)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(horizontal = 11.dp, vertical = 10.dp),
+            .padding(horizontal = 20.dp, vertical = 17.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        NavIcon(tab, selected)
-        Spacer(Modifier.width(11.dp))
+        NavIcon(tab)
+        Spacer(Modifier.width(18.dp))
         Txt(
             tab.label,
-            color = labelColor,
-            size = 13,
-            weight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            letterSpacing = 0.3f,
+            color = p.text,
+            size = 17,
+            weight = if (selected) FontWeight.Medium else FontWeight.Normal,
+            maxLines = 1,
         )
-        Spacer(Modifier.weight(1f))
-        if (selected) {
-            Box(Modifier.size(4.dp).clip(RoundedCornerShape(999.dp)).background(p.accent.copy(alpha = 0.9f)))
-        }
     }
 }
 
 @Composable
-private fun NavIcon(tab: Tab, selected: Boolean) {
-    val p = LocalPalette.current
-    val c = if (selected) p.accent else p.subText.copy(alpha = 0.85f)
-    Canvas(Modifier.size(16.dp)) {
+private fun NavIcon(tab: Tab) {
+    val c = LocalPalette.current.text
+    Canvas(Modifier.size(22.dp)) {
         val s = size.minDimension
         when (tab) {
             Tab.Overview -> {
-                val g = s * 0.06f
                 val b = s * 0.40f
-                val r = CornerRadius(s * 0.10f, s * 0.10f)
+                val gap = s * 0.10f
+                val r = CornerRadius(s * 0.07f, s * 0.07f)
                 drawRoundRect(c, Offset(0f, 0f), Size(b, b), r)
                 drawRoundRect(c, Offset(s - b, 0f), Size(b, b), r)
                 drawRoundRect(c, Offset(0f, s - b), Size(b, b), r)
-                drawRoundRect(c.copy(alpha = 0.5f), Offset(s - b, s - b), Size(b, b), r)
+                drawRoundRect(c, Offset(s - b, s - b), Size(b, b), r)
             }
             Tab.Power -> {
                 val path = Path().apply {
-                    moveTo(s * 0.58f, s * 0.04f)
-                    lineTo(s * 0.20f, s * 0.56f)
-                    lineTo(s * 0.46f, s * 0.56f)
-                    lineTo(s * 0.38f, s * 0.96f)
-                    lineTo(s * 0.80f, s * 0.42f)
-                    lineTo(s * 0.53f, s * 0.42f)
+                    moveTo(s * 0.58f, s * 0.02f)
+                    lineTo(s * 0.16f, s * 0.58f)
+                    lineTo(s * 0.45f, s * 0.58f)
+                    lineTo(s * 0.38f, s * 0.98f)
+                    lineTo(s * 0.84f, s * 0.40f)
+                    lineTo(s * 0.54f, s * 0.40f)
                     close()
                 }
                 drawPath(path, c)
             }
             Tab.Model -> {
-                val r = s * 0.11f
-                drawCircle(c, r, Offset(s * 0.22f, s * 0.26f))
-                drawCircle(c, r, Offset(s * 0.78f, s * 0.26f))
-                drawCircle(c, r, Offset(s * 0.28f, s * 0.76f))
-                drawCircle(c, r, Offset(s * 0.76f, s * 0.74f))
-                val sw = s * 0.07f
-                drawLine(c.copy(alpha = 0.75f), Offset(s * 0.3f, s * 0.28f), Offset(s * 0.7f, s * 0.26f), sw)
-                drawLine(c.copy(alpha = 0.75f), Offset(s * 0.26f, s * 0.36f), Offset(s * 0.28f, s * 0.64f), sw)
-                drawLine(c.copy(alpha = 0.75f), Offset(s * 0.38f, s * 0.74f), Offset(s * 0.66f, s * 0.73f), sw)
+                val sw = s * 0.075f
+                val r = s * 0.13f
+                drawLine(c, Offset(s * 0.24f, s * 0.26f), Offset(s * 0.76f, s * 0.26f), sw)
+                drawLine(c, Offset(s * 0.24f, s * 0.26f), Offset(s * 0.34f, s * 0.74f), sw)
+                drawLine(c, Offset(s * 0.76f, s * 0.26f), Offset(s * 0.66f, s * 0.74f), sw)
+                drawLine(c, Offset(s * 0.34f, s * 0.74f), Offset(s * 0.66f, s * 0.74f), sw)
+                drawCircle(c, r, Offset(s * 0.22f, s * 0.24f))
+                drawCircle(c, r, Offset(s * 0.78f, s * 0.24f))
+                drawCircle(c, r, Offset(s * 0.32f, s * 0.78f))
+                drawCircle(c, r, Offset(s * 0.68f, s * 0.78f))
             }
             Tab.Settings -> {
-                drawCircle(c, s * 0.34f, Offset(s / 2f, s / 2f), style = Stroke(s * 0.11f))
-                drawCircle(c, s * 0.10f, Offset(s / 2f, s / 2f))
+                val cx = s / 2f
+                val cy = s / 2f
+                drawCircle(c, s * 0.30f, Offset(cx, cy), style = Stroke(s * 0.13f))
+                for (i in 0 until 8) {
+                    val a = Math.toRadians((i * 45).toDouble())
+                    val dx = kotlin.math.cos(a).toFloat()
+                    val dy = kotlin.math.sin(a).toFloat()
+                    drawLine(
+                        c,
+                        Offset(cx + dx * s * 0.38f, cy + dy * s * 0.38f),
+                        Offset(cx + dx * s * 0.50f, cy + dy * s * 0.50f),
+                        strokeWidth = s * 0.13f,
+                        cap = StrokeCap.Round,
+                    )
+                }
             }
         }
     }
 }
 
+/** 概览条：与 CTFkit 经典工作台顶部的「概览 方向 … 工具 …」统计条同款。 */
 @Composable
-private fun AppTopBar(tab: Tab, snap: JsonObject?) {
+private fun StatusStrip(s: JsonObject) {
     val p = LocalPalette.current
-    val mode = snap?.str("mode", "smart") ?: "smart"
-    val backend = snap?.str("backend", "-") ?: "-"
-    val level = snap?.objOrNull("level")?.int("current", 3) ?: 3
-    val alerts = snap?.arr("alerts")?.size ?: 0
-    Row(
-        Modifier.fillMaxWidth().height(60.dp).padding(horizontal = 30.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    val mode = s.str("mode", "smart")
+    val backend = s.str("backend", "-")
+    val level = s.objOrNull("level")?.int("current", 3) ?: 3
+    val alerts = s.arr("alerts").size
+    Box(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(p.surface)
+            .padding(horizontal = 16.dp, vertical = 13.dp)
     ) {
-        Txt(
-            "NPUTune  /  ${tab.pageTitle}",
-            color = p.placeholder,
-            size = 11,
-            weight = FontWeight.Medium,
-            letterSpacing = 0.6f,
-        )
-        Spacer(Modifier.weight(1f))
-        Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
-            StatusChip(
-                text = if (mode == "smart") "智能模式" else "手动模式",
-                color = if (mode == "smart") p.accent else p.subText,
-                pulse = mode == "smart",
-            )
-            StatusChip(text = "当前 ${LEVEL_NAMES[level] ?: "$level 档"}", color = p.accent2)
-            StatusChip(text = if (backend == "mock") "模拟后端" else "真实后端", color = if (backend == "mock") p.warning else p.success)
-            if (alerts > 0) StatusChip(text = "$alerts 条告警", color = p.warning)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(22.dp)) {
+            Txt("概览", color = p.text, size = 14, weight = FontWeight.Medium)
+            Txt("模式 ${if (mode == "smart") "智能" else "手动"}", color = p.text, size = 13)
+            Txt("当前 ${LEVEL_NAMES[level] ?: "$level 档"}", color = p.text, size = 13)
+            Txt("后端 ${if (backend == "mock") "模拟" else "真实"}", color = p.text, size = 13)
+            Txt("告警 ${alerts} 条", color = if (alerts > 0) p.warning else p.text, size = 13)
+            Spacer(Modifier.weight(1f))
+            Txt("Rust 核心在线", color = p.subText, size = 12)
         }
     }
 }
@@ -863,10 +794,12 @@ private fun OverviewPage(s: JsonObject, history: List<HistoryPoint>, exePath: St
         subtitle = "NPU 利用率、CPU 封装功耗（RAPL Package）与系统热区温度；小模型在设定区间内自动选档，经 Windows 电源模式与进程效率模式落地。",
     )
 
-    // 统计条：细描边容器内 4 栏（窄窗 2×2）
-    val statsShape = RoundedCornerShape(14.dp)
+    StatusStrip(s)
+
+    // 统计条：深灰圆角卡片内 4 栏（窄窗 2×2）
+    val statsShape = RoundedCornerShape(16.dp)
     BoxWithConstraints(
-        Modifier.fillMaxWidth().clip(statsShape).background(p.surface.copy(alpha = 0.72f)).border(1.dp, p.cardBorder, statsShape)
+        Modifier.fillMaxWidth().clip(statsShape).background(p.surface)
     ) {
         val narrow = maxWidth < 720.dp
         if (narrow) {
@@ -1113,41 +1046,41 @@ private fun PowerPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
     )
 
     // 封装功耗大卡片 + 四域拆分
-    TechCard(modifier = Modifier.fillMaxWidth(), borderAccent = true) {
+    TechCard(modifier = Modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.Top) {
+            ColorBadge("PKG", p.accent, 42.dp)
+            Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.size(6.dp).clip(RoundedCornerShape(999.dp)).background(p.accent))
-                    Spacer(Modifier.width(8.dp))
-                    Txt("CPU 封装总功耗", color = p.subText, size = 12, letterSpacing = 0.3f)
+                    Txt("CPU 封装总功耗", color = p.subText, size = 13)
                     Spacer(Modifier.width(10.dp))
                     Pill("RAPL Package", p.accent)
                 }
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.Bottom) {
-                    Txt(fmt(packageW, 1), color = p.text, size = 46, weight = FontWeight.SemiBold, letterSpacing = -1f)
+                    Txt(fmt(packageW, 1), color = p.text, size = 46, weight = FontWeight.SemiBold)
                     Spacer(Modifier.width(8.dp))
                     Txt("W", color = p.subText, size = 16, modifier = Modifier.padding(bottom = 8.dp))
                     Spacer(Modifier.width(14.dp))
-                    Txt("≈ 整颗 CPU 封装（核心 + 核显 + 内存控制器 + 非核心）", color = p.placeholder, size = 11, modifier = Modifier.padding(bottom = 10.dp))
+                    Txt("≈ 整颗 CPU 封装（核心 + 核显 + 内存控制器 + 非核心）", color = p.subText, size = 12, modifier = Modifier.padding(bottom = 9.dp))
                 }
                 Spacer(Modifier.height(6.dp))
                 Txt(
                     "来源：PDH \\Energy Meter(*)\\Power 的 rapl_package0_pkg（mW → W），读数随 CPU 负载与电源模式波动（本机空闲数瓦到十余瓦、活跃可达约 27 W）；无需安装 PawnIO 内核驱动。",
                     color = p.subText,
-                    size = 12,
-                    lineHeight = 18.sp,
+                    size = 13,
+                    lineHeight = 19.sp,
                 )
             }
         }
         Spacer(Modifier.height(18.dp))
-        PowerDomainRow("CPU 封装 Package", "pkg（MSR_PKG_ENERGY_STATUS）", packageW, 45.0, p.accent)
+        PowerDomainRow("CPU 封装 Package", "pkg（MSR_PKG_ENERGY_STATUS）", packageW, 45.0, p.accent, "PKG")
         Spacer(Modifier.height(12.dp))
-        PowerDomainRow("CPU 核心 PP0", "cores（MSR_PP0_ENERGY_STATUS）", coresW, 45.0, p.accent2)
+        PowerDomainRow("CPU 核心 PP0", "cores（MSR_PP0_ENERGY_STATUS）", coresW, 45.0, p.accent2, "P0")
         Spacer(Modifier.height(12.dp))
-        PowerDomainRow("核显 / 非核心 PP1", "graphics（MSR_PP1_ENERGY_STATUS）", graphicsW, 45.0, p.warning)
+        PowerDomainRow("核显 / 非核心 PP1", "graphics（MSR_PP1_ENERGY_STATUS）", graphicsW, 45.0, p.warning, "P1")
         Spacer(Modifier.height(12.dp))
-        PowerDomainRow("内存 DRAM", "dram（MSR_DRAM_ENERGY_STATUS）", dramW, 45.0, p.success)
+        PowerDomainRow("内存 DRAM", "dram（MSR_DRAM_ENERGY_STATUS）", dramW, 45.0, p.success, "DR")
     }
 
     // 手动档位与区间
@@ -1224,19 +1157,21 @@ private fun PowerPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
 }
 
 @Composable
-private fun PowerDomainRow(label: String, sub: String, value: Double?, fullScale: Double, color: Color) {
+private fun PowerDomainRow(label: String, sub: String, value: Double?, fullScale: Double, color: Color, badge: String) {
     val p = LocalPalette.current
-    Column(Modifier.fillMaxWidth()) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(5.dp).clip(RoundedCornerShape(999.dp)).background(color))
-            Spacer(Modifier.width(8.dp))
-            Txt(label, color = p.text, size = 13, weight = FontWeight.Medium)
-            Spacer(Modifier.width(8.dp))
-            Txt(sub, color = p.placeholder, size = 11, modifier = Modifier.weight(1f))
-            Txt("${fmt(value, if ((value ?: 0.0) < 1.0) 2 else 1)} W", color = p.text, size = 13, weight = FontWeight.SemiBold)
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+        ColorBadge(badge, color, 36.dp)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Txt(label, color = p.text, size = 14, weight = FontWeight.Medium)
+                Spacer(Modifier.width(8.dp))
+                Txt(sub, color = p.placeholder, size = 12, modifier = Modifier.weight(1f))
+                Txt("${fmt(value, if ((value ?: 0.0) < 1.0) 2 else 1)} W", color = p.text, size = 14, weight = FontWeight.SemiBold)
+            }
+            Spacer(Modifier.height(7.dp))
+            ProgressBar(fraction = ((value ?: 0.0) / fullScale).toFloat(), height = 6.dp, color = color)
         }
-        Spacer(Modifier.height(6.dp))
-        ProgressBar(fraction = ((value ?: 0.0) / fullScale).toFloat(), height = 5.dp, color = color)
     }
 }
 
@@ -1249,25 +1184,24 @@ private fun LevelButton(level: Int, label: String, selected: Boolean, modifier: 
     val bg by animateColorAsState(
         when {
             selected -> p.accent
-            hovered -> p.surfaceHover
-            else -> p.surfaceHigh.copy(alpha = 0.45f)
+            hovered -> p.cardBorder.copy(alpha = 0.75f)
+            else -> p.surfaceHover
         },
-        tween(160),
+        tween(140),
         label = "levelBg",
     )
-    val fg = if (selected) (if (p.dark) Color(0xFF1B140C) else Color(0xFFFFFBF5)) else p.text
+    val fg = if (selected) (if (p.dark) Color(0xFF08111F) else Color.White) else p.text
     Column(
         modifier = modifier
             .clip(shape)
             .background(bg)
-            .border(1.dp, if (selected) p.accent else p.cardBorder, shape)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(vertical = 12.dp, horizontal = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Txt("$level", color = fg, size = 20, weight = FontWeight.SemiBold, maxLines = 1)
         Spacer(Modifier.height(2.dp))
-        Txt(label, color = if (selected) fg.copy(alpha = 0.8f) else p.subText, size = 11, maxLines = 1)
+        Txt(label, color = if (selected) fg.copy(alpha = 0.82f) else p.subText, size = 12, maxLines = 1)
     }
 }
 
@@ -1373,8 +1307,10 @@ private fun ModelPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
     val ready = model.bool("ready")
     val warmup = model.bool("warmup")
 
-    TechCard(modifier = Modifier.fillMaxWidth(), borderAccent = true) {
+    TechCard(modifier = Modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            ColorBadge("NN", p.accent, 42.dp)
+            Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Pill(if (ready) "ONNX Runtime 就绪" else "未就绪", if (ready) p.success else p.danger)
@@ -1484,7 +1420,7 @@ private fun SettingsPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
             AccentSwitch(st.bool("log_samples", true), onSend, "log_samples")
         }
         RowDivider()
-        SettingBlock("主题", "跟随系统时按 Windows 深浅色自动切换暮色暖光配色") {
+        SettingBlock("主题", "跟随系统时按 Windows 深浅色自动切换深色 / 浅色界面") {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 for ((key, label) in listOf("system" to "跟随系统", "light" to "浅色", "dark" to "深色")) {
                     ChoiceChip(label, selected = theme == key) {
@@ -1599,17 +1535,17 @@ private fun ChoiceChip(label: String, selected: Boolean, onClick: () -> Unit) {
     val p = LocalPalette.current
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    val shape = RoundedCornerShape(8.dp)
+    val shape = RoundedCornerShape(10.dp)
     val bg by animateColorAsState(
         when {
             selected -> p.selectedBg
             hovered -> p.surfaceHover
-            else -> Color.Transparent
+            else -> p.surfaceHigh
         },
-        tween(160),
+        tween(140),
         label = "choiceBg",
     )
-    val border by animateColorAsState(if (selected) p.accent.copy(alpha = 0.65f) else p.cardBorder, tween(160), label = "choiceBorder")
+    val border by animateColorAsState(if (selected) p.accent else Color.Transparent, tween(140), label = "choiceBorder")
     Box(
         modifier = Modifier
             .clip(shape)
@@ -1619,7 +1555,7 @@ private fun ChoiceChip(label: String, selected: Boolean, onClick: () -> Unit) {
             .padding(horizontal = 14.dp, vertical = 8.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Txt(label, color = if (selected) p.accent else if (hovered) p.text else p.subText, size = 12, weight = if (selected) FontWeight.SemiBold else FontWeight.Normal, maxLines = 1)
+        Txt(label, color = if (selected) p.accent else p.text, size = 13, weight = if (selected) FontWeight.Medium else FontWeight.Normal, maxLines = 1)
     }
 }
 
@@ -1636,7 +1572,7 @@ private fun PluginAndAlerts(s: JsonObject, onSend: (JsonObject) -> Unit) {
         plugins.forEach { item ->
             val o = item as? JsonObject ?: return@forEach
             Column(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.surfaceHigh.copy(alpha = 0.35f)).border(1.dp, p.cardBorder.copy(alpha = 0.8f), RoundedCornerShape(12.dp)).padding(14.dp)
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.surfaceHigh).padding(14.dp)
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Pill(o.str("id", "?"), p.accent)
