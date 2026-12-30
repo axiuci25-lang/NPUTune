@@ -1,0 +1,33 @@
+# Rust
+rust/target/
+**/*.rs.bk
+
+# Gradle / Kotlin / JVM
+app/.gradle/
+app/build/
+.gradle/
+*.class
+*.log
+
+# Local packaging output & scratch
+dist/
+build/
+*.msi
+*.exe
+
+# IDE / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Keep shipped runtime assets under version control
+!rust/crates/nputune-core/assets/*.onnx
+!rust/crates/nputune-core/assets/*.json
+!app/src/main/resources/nputune.ico

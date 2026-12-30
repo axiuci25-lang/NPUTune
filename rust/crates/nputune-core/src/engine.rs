@@ -1,0 +1,735 @@
+//! 引擎：持有配置、后端、插件、日志与告警，按固定周期采样并执行调控。
+//! 对外提供 JSON 快照与 JSON 命令，JNI 层只做字符串转发。
+
+use crate::backend::{create_backend, now_ms, Action, Backend, Sample};
+use crate::config::Config;
+use crate::logging::JsonlLogger;
+use crate::plugin::{Alert, NpuPowerPlugin, PluginDecision, PluginManager, PLUGIN_ID};
+use crate::APP_VERSION;
+use anyhow::{anyhow, Result};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+pub struct Engine {
+    pub data_dir: PathBuf,
+    pub exe_path: String,
+    pub cfg: Config,
+    backend: Box<dyn Backend>,
+    plugins: PluginManager,
+    logger: JsonlLogger,
+    alerts: VecDeque<Alert>,
+    alert_cooldown: std::collections::HashMap<String, u64>,
+    last_sample: Option<Sample>,
+    last_decision: Option<PluginDecision>,
+    last_action: Option<Action>,
+    applied_level: u8,
+    tick_count: u64,
+    last_tick_ms: u64,
+    started_ms: u64,
+    #[allow(dead_code)]
+    ort_dll: Option<PathBuf>,
+    warnings: Vec<String>,
+}
+
+fn resolve_ort_dll(data_dir: &Path, exe_path: &str) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(p) = std::env::var("NPUTUNE_ORT_DLL") {
+        candidates.push(PathBuf::from(p));
+    }
+    // 核心 DLL 自身所在目录：jpackage 启动器下 ProcessHandle 拿到的 exe 路径可能为空，
+    // 而 nputune_core.dll 与 onnxruntime.dll 始终同目录部署，这里是最可靠的定位方式。
+    if let Some(dir) = current_module_dir() {
+        candidates.push(dir.join("onnxruntime.dll"));
+    }
+    if !exe_path.is_empty() {
+        if let Some(dir) = Path::new(exe_path).parent() {
+            candidates.push(dir.join("onnxruntime.dll"));
+            candidates.push(dir.join("runtime").join("onnxruntime.dll"));
+            candidates.push(dir.join("..").join("runtime").join("onnxruntime.dll"));
+        }
+    }
+    candidates.push(data_dir.join("onnxruntime.dll"));
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("onnxruntime.dll"));
+            candidates.push(dir.join("runtime").join("onnxruntime.dll"));
+        }
+    }
+    if let Ok(dll) = libloading_hint() {
+        candidates.push(dll);
+    }
+    candidates.into_iter().find(|p| p.exists())
+}
+
+/// 返回当前模块（nputune_core.dll，或单测时的测试可执行文件）所在目录。
+#[cfg(windows)]
+fn current_module_dir() -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleExW(flags: u32, addr: *const std::ffi::c_void, out: *mut isize) -> i32;
+        fn GetModuleFileNameW(module: isize, buf: *mut u16, size: u32) -> u32;
+    }
+    const FROM_ADDRESS: u32 = 0x0000_0004;
+    const UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+    unsafe {
+        let mut handle: isize = 0;
+        let addr = current_module_dir as *const std::ffi::c_void;
+        if GetModuleHandleExW(FROM_ADDRESS | UNCHANGED_REFCOUNT, addr, &mut handle) == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; 1024];
+        let n = GetModuleFileNameW(handle, buf.as_mut_ptr(), buf.len() as u32) as usize;
+        if n == 0 || n >= buf.len() {
+            return None;
+        }
+        let path = PathBuf::from(OsString::from_wide(&buf[..n]));
+        path.parent().map(|p| p.to_path_buf())
+    }
+}
+
+#[cfg(not(windows))]
+fn current_module_dir() -> Option<PathBuf> {
+    None
+}
+
+/// 开发期：核心 DLL 同级目录若没有 onnxruntime.dll，回退到环境变量 NPUTUNE_ORT_DLL 已处理；
+/// 这里不再猜测其他路径，避免把开发机路径写进发布版。
+fn libloading_hint() -> Result<PathBuf> {
+    if let Ok(p) = std::env::var("NPUTUNE_ORT_DLL") {
+        return Ok(PathBuf::from(p));
+    }
+    Err(anyhow!("no hint"))
+}
+
+#[cfg(windows)]
+fn apply_autostart(enabled: bool, exe_path: &str) -> Result<()> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+    if exe_path.is_empty() {
+        return Err(anyhow!("可执行文件路径为空，无法设置开机自启"));
+    }
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let (key, _) = hkcu.create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")?;
+    if enabled {
+        key.set_value("NPUTune", &format!("\"{}\"", exe_path))?;
+    } else {
+        let _ = key.delete_value("NPUTune");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn apply_autostart(_enabled: bool, _exe_path: &str) -> Result<()> {
+    Ok(())
+}
+
+impl Engine {
+    pub fn new(data_dir: PathBuf, exe_path: String, cfg_override: Option<Config>) -> Self {
+        let _ = std::fs::create_dir_all(&data_dir);
+        let cfg = cfg_override.unwrap_or_else(|| Config::load(&data_dir));
+        let logger = JsonlLogger::new(&data_dir);
+        let ort_dll = resolve_ort_dll(&data_dir, &exe_path);
+        let mut plugins = PluginManager::new();
+        let empty = PathBuf::new();
+        plugins.register(Box::new(NpuPowerPlugin::new(&data_dir, ort_dll.as_ref().unwrap_or(&empty))));
+        let backend = create_backend(&cfg.backend, &cfg.mock_scenario);
+        let started_ms = now_ms();
+        let mut warnings = Vec::new();
+        if ort_dll.is_none() {
+            warnings.push("未找到 onnxruntime.dll：智能策略将回退为纯规则引擎".into());
+        }
+        Self {
+            data_dir,
+            exe_path,
+            cfg,
+            backend,
+            plugins,
+            logger,
+            alerts: VecDeque::new(),
+            alert_cooldown: std::collections::HashMap::new(),
+            last_sample: None,
+            last_decision: None,
+            last_action: None,
+            applied_level: 3,
+            tick_count: 0,
+            last_tick_ms: 0,
+            started_ms,
+            ort_dll,
+            warnings,
+        }
+    }
+
+    fn push_alert(&mut self, severity: &str, message: &str, source: &str) {
+        let ts = now_ms();
+        let key: String = format!("{}:{}", source, message.chars().take(28).collect::<String>());
+        if let Some(last) = self.alert_cooldown.get(&key) {
+            if ts.saturating_sub(*last) < 30_000 {
+                return;
+            }
+        }
+        self.alert_cooldown.insert(key, ts);
+        self.alerts.push_back(Alert { ts_ms: ts, severity: severity.into(), source: source.into(), message: message.into() });
+        while self.alerts.len() > 50 {
+            self.alerts.pop_front();
+        }
+    }
+
+    /// 执行一个采样-决策-应用周期
+    pub fn tick(&mut self) {
+        let tick_start = now_ms();
+        let sample = match self.backend.sample() {
+            Ok(s) => s,
+            Err(e) => {
+                self.push_alert("error", &format!("采样失败：{e}"), "backend");
+                let mut fallback = self.last_sample.clone().unwrap_or_default();
+                fallback.ts_ms = tick_start;
+                fallback.notes = vec![format!("采样失败，沿用上次数据：{e}")];
+                fallback
+            }
+        };
+
+        let smart = self.cfg.mode == "smart";
+        let decision = match self.plugins.primary_mut() {
+            Some(p) => p.tick(&sample, &self.cfg, smart),
+            None => PluginDecision {
+                level: self.cfg.manual_level,
+                source: "none".into(),
+                heuristic_level: self.cfg.manual_level,
+                model_suggested: None,
+                model_status: None,
+                alerts: vec![],
+            },
+        };
+        for a in &decision.alerts {
+            self.push_alert(&a.severity, &a.message, &a.source);
+        }
+
+        let (level, source) = if smart {
+            (decision.level.clamp(self.cfg.min_level, self.cfg.max_level), decision.source.clone())
+        } else {
+            (self.cfg.manual_level.clamp(1, 5), "manual".to_string())
+        };
+        self.applied_level = level;
+        let action = Action::from_level(level);
+        if let Err(e) = self.backend.apply(&action) {
+            self.push_alert("error", &format!("应用档位 {level} 失败：{e}"), "backend");
+        }
+
+        if self.cfg.log_samples {
+            self.logger.append(&json!({
+                "ts": tick_start,
+                "backend": self.backend.name(),
+                "mode": self.cfg.mode,
+                "level": level,
+                "source": source,
+                "npu_util_pct": sample.npu_util_pct,
+                "soc_power_w": sample.soc_power_w,
+                "cpu_power_w": sample.cpu_power_w,
+                "dram_power_w": sample.dram_power_w,
+                "temp_c": sample.temp_c,
+                "cpu_util_pct": sample.cpu_util_pct,
+                "on_ac": sample.on_ac,
+                "battery_pct": sample.battery_pct,
+                "overlay": action.overlay,
+                "ecoqos": action.ecoqos,
+            }));
+        }
+
+        self.last_action = Some(action);
+        self.last_sample = Some(sample);
+        self.last_decision = Some(decision);
+        self.tick_count += 1;
+        self.last_tick_ms = tick_start;
+
+        // 防日志无限增长
+        if self.alerts.len() > 50 {
+            while self.alerts.len() > 50 {
+                self.alerts.pop_front();
+            }
+        }
+    }
+
+    fn level_source(&self) -> (u8, String) {
+        if self.cfg.mode == "manual" {
+            (self.applied_level, "manual".into())
+        } else {
+            match &self.last_decision {
+                Some(d) => (self.applied_level, d.source.clone()),
+                None => (self.applied_level, "init".into()),
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> Value {
+        let sample = self.last_sample.clone().unwrap_or_default();
+        let (level, source) = self.level_source();
+        let action = self.last_action.clone().unwrap_or_else(|| Action::from_level(level));
+        let model_status = self.last_decision.as_ref().and_then(|d| d.model_status.clone());
+        let heuristic = self.last_decision.as_ref().map(|d| d.heuristic_level).unwrap_or(self.cfg.manual_level);
+        let model_suggested = self.last_decision.as_ref().and_then(|d| d.model_suggested);
+
+        let processes: Vec<Value> = sample
+            .npu_processes
+            .iter()
+            .map(|p| json!({"pid": p.pid, "name": p.name, "util_pct": p.util_pct}))
+            .collect();
+
+        json!({
+            "ts": now_ms(),
+            "version": APP_VERSION,
+            "backend": self.backend.name(),
+            "tick": self.tick_count,
+            "last_tick_ms": self.last_tick_ms,
+            "started_ms": self.started_ms,
+            "npu": {
+                "present": sample.npu_present,
+                "util_pct": sample.npu_util_pct,
+                "power_w": sample.npu_power_w,
+                "freq_mhz": sample.npu_freq_mhz,
+                "processes": processes,
+            },
+            "power": {
+                "soc_w": sample.soc_power_w,
+                "cpu_w": sample.cpu_power_w,
+                "dram_w": sample.dram_power_w,
+            },
+            "thermal": {
+                "temp_c": sample.temp_c,
+                "temp_wall_c": self.cfg.temp_wall_c,
+            },
+            "system": {
+                "cpu_pct": sample.cpu_util_pct,
+                "on_ac": sample.on_ac,
+                "battery_pct": sample.battery_pct,
+            },
+            "mode": self.cfg.mode,
+            "level": {
+                "current": level,
+                "manual": self.cfg.manual_level,
+                "min": self.cfg.min_level,
+                "max": self.cfg.max_level,
+                "perf_floor": self.cfg.perf_floor,
+                "heuristic": heuristic,
+                "model_suggested": model_suggested,
+                "source": source,
+            },
+            "knobs": {
+                "overlay": action.overlay,
+                "ecoqos": action.ecoqos,
+                "npu_power_limit_writable": false,
+                "npu_power_readable": false,
+                "npu_freq_readable": false,
+                "npu_temp_readable": false,
+            },
+            "model": model_status,
+            "alerts": self.alerts.iter().cloned().collect::<Vec<_>>(),
+            "plugins": self.plugins.manifests(),
+            "settings": {
+                "autostart": self.cfg.autostart,
+                "minimize_to_tray": self.cfg.minimize_to_tray,
+                "theme": self.cfg.theme,
+                "sample_interval_ms": self.cfg.sample_interval_ms,
+                "log_samples": self.cfg.log_samples,
+                "learning_rate": self.cfg.model_learning_rate,
+                "backend": self.cfg.backend,
+                "mock_scenario": self.backend.scenario().unwrap_or_else(|| self.cfg.mock_scenario.clone()),
+                "temp_wall_c": self.cfg.temp_wall_c,
+                "perf_floor": self.cfg.perf_floor,
+            },
+            "notes": sample.notes,
+            "warnings": self.warnings,
+            "capabilities": {
+                "npu_power_limit_writable": false,
+                "note": "Windows 没有公开接口写入 Intel NPU 功耗上限；档位通过 Windows 电源模式叠加层与 NPU 活跃进程效率模式落地。NPU 专属功耗/频率/温度无公开读取接口，面板如实显示 N/A。"
+            }
+        })
+    }
+
+    fn save_cfg(&self) -> Result<()> {
+        self.cfg.save(&self.data_dir)
+    }
+
+    fn rebuild_backend(&mut self) {
+        self.backend.restore();
+        self.backend = create_backend(&self.cfg.backend, &self.cfg.mock_scenario);
+    }
+
+    /// 处理 JSON 命令，返回 {ok, data|error}
+    pub fn handle_command(&mut self, payload: &Value) -> Value {
+        let cmd = payload.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+        let res: Result<Value> = match cmd {
+            "get_state" => Ok(self.snapshot()),
+            "set_mode" => {
+                let mode = payload.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+                if mode != "smart" && mode != "manual" {
+                    Err(anyhow!("mode 只能是 smart 或 manual"))
+                } else {
+                    self.cfg.mode = mode.to_string();
+                    self.save_cfg().map(|_| self.snapshot())
+                }
+            }
+            "set_manual_level" => {
+                let level = payload.get("level").and_then(|v| v.as_u64()).unwrap_or(0);
+                if !(1..=5).contains(&level) {
+                    Err(anyhow!("level 必须在 1..5"))
+                } else {
+                    self.cfg.manual_level = level as u8;
+                    // 手动点选档位即视为切到手动模式，避免智能模式在下一周期立刻覆盖用户选择
+                    self.cfg.mode = "manual".into();
+                    let sample = self.last_sample.clone().unwrap_or_default();
+                    if let Some(p) = self.plugins.primary_mut() {
+                        p.feedback(&sample, &self.cfg, self.cfg.manual_level);
+                    }
+                    // 手动设定立即生效一次，不等下一个周期
+                    let action = Action::from_level(self.cfg.manual_level);
+                    let _ = self.backend.apply(&action);
+                    self.last_action = Some(action);
+                    self.applied_level = self.cfg.manual_level;
+                    self.save_cfg().map(|_| self.snapshot())
+                }
+            }
+            "set_bounds" => {
+                let min = payload.get("min").and_then(|v| v.as_u64()).unwrap_or(0);
+                let max = payload.get("max").and_then(|v| v.as_u64()).unwrap_or(0);
+                if !(1..=5).contains(&min) || !(1..=5).contains(&max) {
+                    Err(anyhow!("区间必须在 1..5"))
+                } else if min > max {
+                    Err(anyhow!("最低档位不能高于最高档位"))
+                } else {
+                    self.cfg.min_level = min as u8;
+                    self.cfg.max_level = max as u8;
+                    self.save_cfg().map(|_| self.snapshot())
+                }
+            }
+            "set_temp_wall" => {
+                let wall = payload.get("temp_wall_c").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                if !(55.0..=100.0).contains(&wall) {
+                    Err(anyhow!("温度墙需在 55..100°C"))
+                } else {
+                    self.cfg.temp_wall_c = wall;
+                    self.save_cfg().map(|_| self.snapshot())
+                }
+            }
+            "set_perf_floor" => {
+                let p = payload.get("perf_floor").and_then(|v| v.as_u64()).unwrap_or(0);
+                if !(1..=5).contains(&p) {
+                    Err(anyhow!("性能下限需在 1..5"))
+                } else {
+                    self.cfg.perf_floor = p as u8;
+                    self.save_cfg().map(|_| self.snapshot())
+                }
+            }
+            "set_settings" => self.cmd_set_settings(payload),
+            "set_backend" => {
+                let b = payload.get("backend").and_then(|v| v.as_str()).unwrap_or("");
+                if b != "real" && b != "mock" {
+                    Err(anyhow!("backend 只能是 real 或 mock"))
+                } else {
+                    self.cfg.backend = b.to_string();
+                    self.rebuild_backend();
+                    self.save_cfg().map(|_| self.snapshot())
+                }
+            }
+            "set_mock_scenario" => {
+                let sc = payload.get("scenario").and_then(|v| v.as_str()).unwrap_or("");
+                const ALLOWED: [&str; 5] = ["idle", "light", "heavy", "burst", "thermal"];
+                if !ALLOWED.contains(&sc) {
+                    Err(anyhow!("未知模拟场景：{sc}"))
+                } else {
+                    self.cfg.mock_scenario = sc.to_string();
+                    self.backend.set_scenario(sc);
+                    self.save_cfg().map(|_| self.snapshot())
+                }
+            }
+            "set_learning_rate" => {
+                let lr = payload.get("learning_rate").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                if !(0.001..=0.2).contains(&lr) {
+                    Err(anyhow!("学习率需在 0.001..0.2"))
+                } else {
+                    self.cfg.model_learning_rate = lr;
+                    self.save_cfg().map(|_| self.snapshot())
+                }
+            }
+            "reset_model" => {
+                if let Some(p) = self.plugins.primary_mut() {
+                    p.reset_model();
+                }
+                self.push_alert("info", "已重置在线模型为离线预训练初始权重", PLUGIN_ID);
+                Ok(self.snapshot())
+            }
+            "clear_alerts" => {
+                self.alerts.clear();
+                Ok(self.snapshot())
+            }
+            "get_logs" => {
+                let lines = self.logger.tail(200);
+                Ok(json!({ "lines": lines, "path": self.logger.log_path().to_string_lossy() }))
+            }
+            "tick_now" => {
+                self.tick();
+                Ok(self.snapshot())
+            }
+            other => {
+                if let Some(r) = self.plugins.dispatch_command(other, payload) {
+                    r.map_err(|e| anyhow!(e))
+                } else {
+                    Err(anyhow!("未知命令：{other}"))
+                }
+            }
+        };
+        match res {
+            Ok(data) => json!({"ok": true, "data": data}),
+            Err(e) => json!({"ok": false, "error": e.to_string()}),
+        }
+    }
+
+    fn cmd_set_settings(&mut self, payload: &Value) -> Result<Value> {
+        if let Some(v) = payload.get("minimize_to_tray").and_then(|v| v.as_bool()) {
+            self.cfg.minimize_to_tray = v;
+        }
+        if let Some(v) = payload.get("theme").and_then(|v| v.as_str()) {
+            if v != "system" && v != "light" && v != "dark" {
+                return Err(anyhow!("theme 只能是 system/light/dark"));
+            }
+            self.cfg.theme = v.to_string();
+        }
+        if let Some(v) = payload.get("sample_interval_ms").and_then(|v| v.as_u64()) {
+            if !(250..=10_000).contains(&v) {
+                return Err(anyhow!("采样周期需在 250..10000 ms"));
+            }
+            self.cfg.sample_interval_ms = v;
+        }
+        if let Some(v) = payload.get("log_samples").and_then(|v| v.as_bool()) {
+            self.cfg.log_samples = v;
+        }
+        if let Some(v) = payload.get("autostart").and_then(|v| v.as_bool()) {
+            apply_autostart(v, &self.exe_path)?;
+            self.cfg.autostart = v;
+        }
+        self.cfg.sanitize();
+        self.save_cfg()?;
+        Ok(self.snapshot())
+    }
+
+    pub fn shutdown(&mut self) {
+        self.plugins.stop_all();
+        self.backend.restore();
+        let _ = self.cfg.save(&self.data_dir);
+    }
+}
+
+// ===================== 全局运行时 =====================
+
+pub struct Runtime {
+    pub engine: Arc<Mutex<Engine>>,
+    pub stop: Arc<AtomicBool>,
+    pub thread: Option<JoinHandle<()>>,
+}
+
+static RUNTIME: OnceLock<Mutex<Option<Runtime>>> = OnceLock::new();
+
+fn runtime_slot() -> &'static Mutex<Option<Runtime>> {
+    RUNTIME.get_or_init(|| Mutex::new(None))
+}
+
+/// 初始化引擎并启动后台采样线程，返回快照 JSON 字符串
+pub fn init(data_dir: &str, exe_path: &str) -> String {
+    let mut slot = runtime_slot().lock().unwrap();
+    if slot.is_some() {
+        drop(slot);
+        return snapshot_json();
+    }
+    let dir = PathBuf::from(data_dir);
+    let engine = Arc::new(Mutex::new(Engine::new(dir, exe_path.to_string(), None)));
+    let stop = Arc::new(AtomicBool::new(false));
+    let eng_thread = engine.clone();
+    let stop_thread = stop.clone();
+    let handle = thread::Builder::new()
+        .name("nputune-tick".into())
+        .spawn(move || loop {
+            if stop_thread.load(Ordering::Relaxed) {
+                break;
+            }
+            let interval = {
+                let g = eng_thread.lock().unwrap();
+                g.cfg.sample_interval_ms
+            };
+            let mut slept = 0u64;
+            while slept < interval && !stop_thread.load(Ordering::Relaxed) {
+                let step = 100u64.min(interval - slept);
+                thread::sleep(Duration::from_millis(step));
+                slept += step;
+            }
+            if stop_thread.load(Ordering::Relaxed) {
+                break;
+            }
+            let mut g = eng_thread.lock().unwrap();
+            g.tick();
+        })
+        .expect("spawn tick thread");
+    *slot = Some(Runtime { engine, stop, thread: Some(handle) });
+    drop(slot);
+    // 立即采样一次，让前端首帧就有数据
+    snapshot_json_after_tick()
+}
+
+fn snapshot_json_after_tick() -> String {
+    if let Some(rt) = runtime_slot().lock().unwrap().as_mut() {
+        let mut g = rt.engine.lock().unwrap();
+        if g.tick_count == 0 {
+            g.tick();
+        }
+        let v = g.snapshot();
+        return v.to_string();
+    }
+    r#"{"error":"runtime not initialized"}"#.to_string()
+}
+
+pub fn snapshot_json() -> String {
+    match runtime_slot().lock().unwrap().as_ref() {
+        Some(rt) => {
+            let g = rt.engine.lock().unwrap();
+            g.snapshot().to_string()
+        }
+        None => r#"{"error":"runtime not initialized"}"#.to_string(),
+    }
+}
+
+pub fn command_json(cmd: &str) -> String {
+    let payload: Value = match serde_json::from_str(cmd) {
+        Ok(v) => v,
+        Err(e) => return json!({"ok": false, "error": format!("命令不是合法 JSON: {e}")}).to_string(),
+    };
+    match runtime_slot().lock().unwrap().as_ref() {
+        Some(rt) => {
+            let mut g = rt.engine.lock().unwrap();
+            g.handle_command(&payload).to_string()
+        }
+        None => json!({"ok": false, "error": "runtime not initialized"}).to_string(),
+    }
+}
+
+/// 单测用：不启动线程，直接构造并 tick 的便捷入口
+pub fn engine_for_test(data_dir: &Path, cfg: Config) -> Engine {
+    Engine::new(data_dir.to_path_buf(), String::new(), Some(cfg))
+}
+
+pub fn shutdown() -> String {
+    let taken = runtime_slot().lock().unwrap().take();
+    if let Some(mut rt) = taken {
+        rt.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = rt.thread.take() {
+            let _ = h.join();
+        }
+        let mut g = rt.engine.lock().unwrap();
+        g.shutdown();
+        json!({"ok": true, "data": "shutdown"}).to_string()
+    } else {
+        json!({"ok": true, "data": "not running"}).to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn mock_cfg() -> Config {
+        let mut c = Config::default();
+        c.backend = "mock".into();
+        c.mock_scenario = "light".into();
+        c.sample_interval_ms = 1000;
+        c
+    }
+
+    #[test]
+    fn mock_engine_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("nputune_engine_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut eng = engine_for_test(&dir, mock_cfg());
+        for _ in 0..15 {
+            eng.tick();
+        }
+        let snap = eng.snapshot();
+        assert_eq!(snap["backend"], "mock");
+        assert!(snap["npu"]["util_pct"].as_f64().unwrap() > 0.0);
+        assert!(snap["power"]["soc_w"].as_f64().unwrap() > 0.0);
+        assert_eq!(eng.tick_count, 15);
+        // 智能模式档位必须在用户区间内
+        let lvl = snap["level"]["current"].as_u64().unwrap();
+        assert!((1..=5).contains(&lvl));
+        // 手动模式立即生效
+        let r = eng.handle_command(&json!({"cmd":"set_mode","mode":"manual"}));
+        assert_eq!(r["ok"], true);
+        let r = eng.handle_command(&json!({"cmd":"set_manual_level","level":5}));
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["data"]["level"]["current"], 5);
+        assert_eq!(r["data"]["knobs"]["overlay"], "best-performance");
+        // 越界参数必须拒绝
+        let r = eng.handle_command(&json!({"cmd":"set_bounds","min":4,"max":2}));
+        assert_eq!(r["ok"], false);
+        let r = eng.handle_command(&json!({"cmd":"set_manual_level","level":9}));
+        assert_eq!(r["ok"], false);
+        let r = eng.handle_command(&json!({"cmd":"nonsense"}));
+        assert_eq!(r["ok"], false);
+        // 日志落盘
+        assert!(dir.join("logs").join("nputune.jsonl").exists());
+        assert!(dir.join("config.json").exists());
+        eng.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smart_mode_stays_within_bounds_and_handles_thermal() {
+        let dir = std::env::temp_dir().join(format!("nputune_engine_test2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = mock_cfg();
+        cfg.min_level = 2;
+        cfg.max_level = 4;
+        cfg.temp_wall_c = 80.0;
+        let mut eng = engine_for_test(&dir, cfg);
+        let _ = eng.handle_command(&json!({"cmd":"set_mock_scenario","scenario":"thermal"}));
+        for _ in 0..20 {
+            eng.tick();
+            let snap = eng.snapshot();
+            let lvl = snap["level"]["current"].as_u64().unwrap();
+            assert!((2..=4).contains(&lvl), "lvl={lvl} out of bounds");
+        }
+        let snap = eng.snapshot();
+        let temp = snap["thermal"]["temp_c"].as_f64().unwrap();
+        assert!(temp > 80.0);
+        // 超过温度墙 5°C 必须压到用户区间最低档 2
+        assert_eq!(snap["level"]["current"], 2);
+        assert_eq!(snap["level"]["source"], "thermal-guard");
+        eng.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alerts_are_reported_when_model_missing_in_test_env() {
+        // 单测环境下若未提供 onnxruntime.dll，插件应自动回退且给出告警
+        let dir = std::env::temp_dir().join(format!("nputune_engine_test3_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::remove_var("NPUTUNE_ORT_DLL");
+        let mut cfg = mock_cfg();
+        cfg.backend = "mock".into();
+        let mut eng = engine_for_test(&dir, cfg);
+        eng.tick();
+        let snap = eng.snapshot();
+        let model_ready = snap["model"]["ready"].as_bool().unwrap_or(false);
+        if !model_ready {
+            assert_eq!(snap["level"]["source"], "heuristic-no-model");
+            let alerts = snap["alerts"].as_array().unwrap();
+            assert!(!alerts.is_empty());
+        }
+        eng.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

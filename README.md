@@ -1,0 +1,199 @@
+<div align="center">
+
+# ⚡ NPUTune
+
+**Windows 上的 Intel NPU 功耗面板 · 小模型智能调档 · Rust 核心 + Miuix 界面**
+
+[![License: MITNC](https://img.shields.io/badge/License-MITNC--1.0-blue.svg)](LICENSE)
+![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D4?logo=windows)
+![Rust](https://img.shields.io/badge/Rust-core-B7410E?logo=rust&logoColor=white)
+![Kotlin](https://img.shields.io/badge/UI-Compose%20Multiplatform%20%2B%20Miuix-7F52FF?logo=kotlin&logoColor=white)
+![Version](https://img.shields.io/badge/version-0.1.0-brightgreen)
+
+实时监控 NPU 利用率 / SoC 功耗 / 温度，用 **ONNX 小型 LSTM 策略模型 + Rust 在线微调** 在用户设定的区间内自动选择 1–5 档功耗策略，经 Windows 电源模式叠加层与进程 EcoQoS 落地。**单进程、无 Electron、无本地端口、数据全部保存在本机。**
+
+</div>
+
+---
+
+## 📸 界面预览
+
+<div align="center">
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshot.png" alt="实时总览与功耗档位控制" /></td>
+<td width="50%"><img src="docs/screenshot-settings.png" alt="设置与插件信息" /></td>
+</tr>
+<tr>
+<td align="center"><sub>实时总览 · 智能/手动档位 · 区间与温度墙</sub></td>
+<td align="center"><sub>托盘/主题/采样周期 · 后端切换 · 插件清单</sub></td>
+</tr>
+</table>
+</div>
+
+> 截图为真机安装版（Windows 11，150% DPI）运行画面；本机未运行 NPU 负载时 NPU 利用率显示 0%，空闲且无 NPU 专用读数的项显示 N/A。
+
+## ✨ 核心特性
+
+- **📊 实时总览**：NPU 利用率、SoC 封装功耗、系统热区温度、CPU 利用率、电池/接电状态，每秒刷新（周期可调 250 ms–10 s）；窄窗口自动变为 2×2 网格。
+- **🎚 5 档功耗控制**：1 极省电 → 2 省电 → 3 均衡 → 4 性能 → 5 满血。
+  - **智能模式**：ONNX LSTM 小模型根据负载、温度、供电状态与用户偏好自动选档，输出永远不越过你设定的区间。
+  - **手动模式**：点击任意档位立即切到手动并生效，同时把这次选择作为个性化反馈样本交给在线模型。
+- **🧠 小模型 + 在线学习**：随包内置 7.5 KB 的 LSTM 骨干（10 维特征 → 16 维隐状态）+ Rust 实现的策略头；运行时只微调最后一层（SGD + 经验回放），权重持久化到本地。模型不可用/预热期自动回退规则启发式并告警。
+- **🛡 安全护栏**：温度墙硬保护（默认 80 °C，触顶强制 1 档并告警）、有负载时性能下限（默认 3 档）、智能区间夹紧、异常自动回退。
+- **🖥 系统托盘常驻**：关闭窗口默认最小化到托盘，可在设置改为直接退出；支持开机自启（`HKCU\...\Run`，无需管理员）；退出时**自动恢复**原始电源方案与叠加层。
+- **🎨 Miuix 界面**：Compose Multiplatform + `top.yukonga.miuix.kmp`（Miuix）组件；主题跟随系统 / 浅色 / 深色。
+- **🧩 通用插件框架**：统一清单（manifest）+ 生命周期（`tick` / `feedback` / `stop` / `command`）；首个插件 `npu.power`，界面底部直接展示插件清单与能力。
+- **📝 本地 JSONL 日志**：可选记录每次采样与决策（5 MB 轮转），面板内可查看最近日志与告警。
+- **📦 精简分发**：`jlink` 裁剪 JVM 运行时（75 MB），jpackage + WiX 生成 MSI 安装包（约 102 MB），支持自定义安装目录、每用户安装、开始菜单与桌面快捷方式。
+
+## 📥 安装与运行
+
+1. 到 [Releases](../../releases/latest) 下载 **`NPUTune-0.1.0.msi`**。
+2. 双击安装（按用户安装，无需管理员权限；安装向导中可**自选安装目录**），自动创建开始菜单与桌面快捷方式。
+3. 从开始菜单或桌面启动 **NPUTune**，窗口打开后即可看到实时数据；关闭窗口默认收进托盘，右键托盘图标可显示主面板或退出。
+
+**系统要求**：Windows 10 / 11 x64。Intel Core Ultra（带 NPU）可获得完整体验；没有 NPU 的机器仍可读取 CPU / SoC / 温度（缺失项显示 N/A），也可在「设置 → 数据后端」切到 **模拟** 用合成负载演示智能调节。
+
+> 卸载：Windows 设置 → 应用 → NPUTune → 卸载。卸载不会删除 `%APPDATA%\NPUTune\` 下的个人配置与日志，可手动清理。
+
+## 🚀 快速上手
+
+| 想做什么 | 在哪里操作 |
+| --- | --- |
+| 开关智能调整 | 「实时总览」或「功耗档位控制」右上角开关 |
+| 手动选档 | 「功耗档位控制」5 个按钮（1 极省电 … 5 满血）；点击即切手动并立即生效 |
+| 限定智能可调范围 | 「智能模式可调区间」双滑块（1–5 档） |
+| 调温度墙 / 性能下限 | 对应滑块：温度墙 55–100 °C，性能下限 1–5 档 |
+| 查看模型与告警 | 「模型状态」「告警」区域；可重置在线模型、清除告警 |
+| 托盘常驻 / 自启 / 主题 / 采样周期 / 后端 | 「设置」区域 |
+| 查看最新采样日志 | 「日志」区域（来自 `logs\nputune.jsonl`） |
+
+**档位如何落地？**
+
+| 档位 | Windows 电源模式叠加层 | 说明 |
+| --- | --- | --- |
+| 1 / 2 | 最佳能效 | 同时降低 NPU 活跃进程能效（EcoQoS） |
+| 3 | 平衡 | 默认均衡 |
+| 4 / 5 | 最佳性能 | 放开性能 |
+
+> ⚠️ **关于电源方案的实测说明**：Windows 的叠加层只在基础电源方案为「平衡」时生效。若你原本用的是「卓越性能」等方案，NPUTune 会在调档期间临时把基础方案切到「平衡」来承载叠加层，并在退出时自动恢复原方案（即使原方案被系统删掉也会用模板重建）。面板上有明确提示，不会悄悄改动。
+>
+> 同时会对持有 NPU 活动实例的进程施加 EcoQoS，退出时恢复。
+
+## 🧠 模型与策略
+
+```mermaid
+flowchart LR
+    A[NPU 利用率<br/>SoC 功耗 / 温度<br/>CPU / 供电 / 电池<br/>区间 / 负载类型] -->|10 维特征| B[ONNX LSTM 骨干<br/>hidden=16 · 7.5 KB]
+    B -->|16 维隐特征| C[Rust 策略头<br/>20 → 5 线性 + softmax]
+    D[4 维状态特征] --> C
+    C --> E[1–5 档决策]
+    E --> F[区间夹紧 · 温度墙 · 性能下限]
+    F --> G[电源模式叠加层 + EcoQoS]
+    H[手动档位 / 实际观测] -->|经验回放 · SGD| C
+    I[模型异常/预热] --> J[规则启发式回退] --> F
+```
+
+- **离线预训练**（`python/make_model.py` + `train_offline.py`）：用合成状态样本生成 LSTM 骨干，再以启发式目标档位训练最后一层（20 → 5），权重导出到 `assets/last_layer_init.json`。
+- **在线微调**（`rust/.../model/mod.rs`）：只更新最后一层，带经验回放；学习率默认 0.03。
+- **来源透明**：快照 `source` 字段会标明当前决策来源：`model` / `heuristic` / `heuristic-no-model` / `warmup`。
+- **隐私**：不联网、不上传；所有数据留在 `%APPDATA%\NPUTune\`。
+
+## 🏗 架构
+
+- **前端**：Kotlin + Compose Multiplatform 1.13 + Miuix 0.9.5（`miuix-ui-desktop` / `miuix-preference-desktop`），`SystemTray` 托盘，窗口自适应屏幕可用区域。
+- **桥接**：JNI 同进程调用 `nputune_core.dll`（`nativeInit` / `nativeSnapshot` / `nativeCommand` / `nativeShutdown` / `nativeVersion`），没有 HTTP/WebSocket 服务。
+- **核心**：Rust `nputune-core`（cdylib）—— 周期采样线程、配置持久化、通用插件框架、内置 `npu.power` 插件、Windows 真实后端 / 模拟后端、ONNX Runtime 推理。
+- **打包**：Gradle fatJar（~70 MB）→ jlink 精简运行时（~75 MB）→ jpackage + WiX 3.14 → MSI（~102 MB）。
+
+```
+NPUTune/
+├── app/                 Compose Multiplatform + Miuix 桌面前端
+├── rust/crates/nputune-core/
+│   ├── src/             engine / plugin / controller / model / backend(windows,mock) / jni_api
+│   └── assets/          nputune_lstm_h16.onnx · last_layer_init.json
+├── python/              模型生成与离线预训练脚本
+├── scripts/             build.ps1 · make_icon.ps1 · JniSmoke.java
+├── docs/                架构设计 · Windows 接口调研 · 截图
+├── LICENSE              MITNC-1.0
+└── README.md
+```
+
+更多细节见 [`docs/architecture.md`](docs/architecture.md) 与 [`docs/windows-telemetry.md`](docs/windows-telemetry.md)。
+
+## 🔍 能读什么、能控什么（诚实披露）
+
+| 能力 | 状态 | 来源 |
+| --- | --- | --- |
+| NPU 利用率 | ✅ 可读 | PDH `GPU Engine` 的 `engtype_neural` 实例（空闲时无实例 → 0%） |
+| SoC / CPU 功耗 | ✅ 可读 | PDH `Energy Meter`（RAPL，mW） |
+| 温度 | ✅ 可读（系统热区） | PDH `Thermal Zone Information`，并非 NPU 专用温度 |
+| CPU 利用率 / 电池 / 接电 | ✅ 可读 | `GetSystemTimes` / `GetSystemPowerStatus` |
+| NPU 专用功耗、频率 | ❌ 无公开接口 → 显示 N/A | 仅 Intel PMT 遥测，Windows 无公开协议 |
+| DRAM 功耗 | ⚠️ 取决于机型 | 本机无该计数器实例 → N/A |
+| 调 NPU 功耗上限（直接写） | ❌ 无公开接口 | IGCL 仅 GPU，IPF/DTT 无 NPU 参与者 |
+| 可控旋钮 | ✅ | ① 电源模式叠加层（节能/平衡/性能）② NPU 活跃进程 EcoQoS |
+
+## 🔧 从源码构建
+
+**准备**（Windows x64）：
+
+1. **Rust GNU 工具链**（`stable-x86_64-pc-windows-gnu`）+ **MinGW-w64**（提供 `dlltool.exe` 等）
+2. **JDK 21**（含 `jpackage` / `jlink`）
+3. **Gradle 9.9.4**（首次构建需联网拉取 Compose/Miuix 依赖）
+4. **ONNX Runtime 1.x win-x64** 动态库 `onnxruntime.dll`（NuGet 包 `Microsoft.ML.OnnxRuntime` 的 `runtimes/win-x64/native/onnxruntime.dll`）
+5. **WiX 3.14**（`candle.exe` / `light.exe`，仅生成 MSI 时需要）
+
+**一键构建**：
+
+```powershell
+pwsh -File scripts\build.ps1
+```
+
+可用环境变量覆盖工具路径：`JDK21_HOME`、`RUST_BIN`、`MINGW_BIN`、`ORT_DLL`、`GRADLE_BAT`、`WIX_HOME`、`NPUTUNE_TOOLS`。脚本会依次执行：`cargo test --release` → `cargo build --release` → `gradle fatJar` → 汇总输入 → `jpackage app-image` → `jpackage msi`。
+
+**产物**：
+
+- `dist\app-image\NPUTune\NPUTune.exe`（免安装目录版）
+- `dist\NPUTune-0.1.0.msi`（安装包）
+
+**开发期直接跑**：把 `app\build\libs\nputune-app.jar`、`nputune_core.dll`、`onnxruntime.dll` 放同一目录，设置 `NPUTUNE_ORT_DLL` 后 `java -jar nputune-app.jar`（或直接运行同目录的 `NPUTune.exe`）。
+
+## ✅ 测试与验证
+
+| 项目 | 结果 |
+| --- | --- |
+| `cargo test --release`（控制器 5 / 模型 3 / 引擎 3） | **11 passed, 0 failed** |
+| `cargo test --release -- --ignored real_backend_smoke`（真机 Core Ultra 7 256V） | **通过**：读取真实功耗/温度/CPU/供电，叠加层切换 1→5→restore 正常 |
+| `scripts/JniSmoke.java`（真实 DLL） | **通过**：版本、真实后端、模型加载、手动档位、非法参数拒绝、智能模式、退出恢复 |
+| jpackage app-image 启动 | **通过**：窗口标题、实时数据、`source=model`、日志落盘 |
+| MSI 安装 → 启动 → 退出 → 卸载（自定义目录） | **通过**：安装 166.9 MB，退出后恢复原电源方案，卸载清理干净 |
+
+重新运行真机冒烟：设置 `NPUTUNE_ORT_DLL` 指向 `onnxruntime.dll` 后执行 `cargo test --release -- --ignored real_backend_smoke --nocapture`。
+
+## 📁 数据位置
+
+| 文件 | 说明 |
+| --- | --- |
+| `%APPDATA%\NPUTune\config.json` | 用户设置（模式、档位、区间、温度墙、主题、托盘等） |
+| `%APPDATA%\NPUTune\logs\nputune.jsonl` | 采样与决策日志（关闭「写入采样日志」即停写；5 MB 轮转 `.1`） |
+| `%APPDATA%\NPUTune\model_last_layer.json` | 在线微调后的策略头权重（可「重置在线模型」） |
+| `%APPDATA%\NPUTune\nputune_lstm_h16.onnx` | 首次启动释放的模型骨干 |
+
+## 🧩 二次开发 / 新插件
+
+1. 在 `rust/crates/nputune-core/src/plugin.rs` 实现 `Plugin` trait（清单 + `tick` / `feedback` / `stop`，按需实现 `command`）。
+2. 在 `PluginManager::register` 注册；前端通过快照的 `plugins[]` 自动展示清单，通过 `nativeCommand` 透传插件命令。
+3. 重新 `scripts\build.ps1` 即可打包。
+
+## ⚠️ 已知限制
+
+- NPU 专用功耗、频率与专用温度在 Windows 无公开读取接口，界面中对这些项显示 N/A 或系统热区近似值。
+- 「调整功耗」通过系统电源模式叠加层 + 进程 EcoQoS 实现，并非直接写 NPU 硬件功耗上限；叠加层生效需要基础方案为「平衡」，因此调档期间会临时切换并在退出时恢复。
+- 首次启动若遇到 ONNX Runtime 或模型加载失败，会自动回退规则启发式并在告警中说明原因。
+- 仅支持 Windows x64。
+
+## 📄 License
+
+本项目采用 **[MITNC-1.0](LICENSE)**（MIT No Claude）协议，详见 `LICENSE`。

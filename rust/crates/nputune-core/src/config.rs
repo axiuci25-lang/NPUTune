@@ -1,0 +1,111 @@
+//! 配置读写：%DATA_DIR%/config.json
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// "smart" 智能调整 | "manual" 手动档位
+    pub mode: String,
+    /// 手动模式档位 1..5
+    pub manual_level: u8,
+    /// 智能模式允许调的最低档位
+    pub min_level: u8,
+    /// 智能模式允许调的最高档位
+    pub max_level: u8,
+    /// 温度墙（摄氏度）
+    pub temp_wall_c: f32,
+    /// 性能下限档位（有负载时至少保持）
+    pub perf_floor: u8,
+    /// 开机自启
+    pub autostart: bool,
+    /// 关闭窗口时最小化到托盘
+    pub minimize_to_tray: bool,
+    /// 主题：system / light / dark
+    pub theme: String,
+    /// 采样周期（毫秒）
+    pub sample_interval_ms: u64,
+    /// 后端：real（真实 Windows 指标）| mock（模拟，用于无 NPU 机器或演示）
+    pub backend: String,
+    /// 模拟后端场景：idle / light / heavy / burst / thermal
+    pub mock_scenario: String,
+    /// 是否把采样写入 JSONL 日志
+    pub log_samples: bool,
+    /// 在线微调学习率
+    pub model_learning_rate: f32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            mode: "smart".into(),
+            manual_level: 3,
+            min_level: 1,
+            max_level: 5,
+            temp_wall_c: 80.0,
+            perf_floor: 3,
+            autostart: false,
+            minimize_to_tray: true,
+            theme: "system".into(),
+            sample_interval_ms: 1000,
+            backend: "real".into(),
+            mock_scenario: "light".into(),
+            log_samples: true,
+            model_learning_rate: 0.03,
+        }
+    }
+}
+
+impl Config {
+    pub fn sanitize(&mut self) {
+        if self.mode != "smart" && self.mode != "manual" {
+            self.mode = "smart".into();
+        }
+        self.min_level = self.min_level.clamp(1, 5);
+        self.max_level = self.max_level.clamp(1, 5);
+        if self.min_level > self.max_level {
+            std::mem::swap(&mut self.min_level, &mut self.max_level);
+        }
+        self.manual_level = self.manual_level.clamp(1, 5);
+        self.perf_floor = self.perf_floor.clamp(1, 5);
+        self.temp_wall_c = self.temp_wall_c.clamp(55.0, 100.0);
+        self.sample_interval_ms = self.sample_interval_ms.clamp(250, 10_000);
+        if self.backend != "real" && self.backend != "mock" {
+            self.backend = "real".into();
+        }
+        if self.theme != "system" && self.theme != "light" && self.theme != "dark" {
+            self.theme = "system".into();
+        }
+        if self.model_learning_rate <= 0.0 || self.model_learning_rate > 0.5 {
+            self.model_learning_rate = 0.03;
+        }
+    }
+
+    pub fn path(data_dir: &Path) -> PathBuf {
+        data_dir.join("config.json")
+    }
+
+    pub fn load(data_dir: &Path) -> Self {
+        let p = Self::path(data_dir);
+        match fs::read_to_string(&p) {
+            Ok(s) => match serde_json::from_str::<Config>(&s) {
+                Ok(mut c) => {
+                    c.sanitize();
+                    c
+                }
+                Err(_) => Self::default(),
+            },
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&self, data_dir: &Path) -> Result<()> {
+        fs::create_dir_all(data_dir).with_context(|| format!("创建数据目录失败: {}", data_dir.display()))?;
+        let s = serde_json::to_string_pretty(self)?;
+        fs::write(Self::path(data_dir), s)?;
+        Ok(())
+    }
+}
