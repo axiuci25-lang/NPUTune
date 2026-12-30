@@ -8,9 +8,9 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D4?logo=windows)
 ![Rust](https://img.shields.io/badge/Rust-core-B7410E?logo=rust&logoColor=white)
 ![Kotlin](https://img.shields.io/badge/UI-Compose%20Multiplatform%20%2B%20Miuix-7F52FF?logo=kotlin&logoColor=white)
-![Version](https://img.shields.io/badge/version-0.1.1-brightgreen)
+![Version](https://img.shields.io/badge/version-0.2.0-brightgreen)
 
-实时监控 NPU 利用率 / CPU 封装功耗（RAPL Package）/ 温度，用 **ONNX 小型 LSTM 策略模型 + Rust 在线微调** 在用户设定的区间内自动选择 1–5 档功耗策略，经 Windows 电源模式叠加层与进程 EcoQoS 落地。**单进程、无 Electron、无本地端口、数据全部保存在本机。**
+实时监控 NPU 利用率 / CPU 封装功耗（RAPL Package）/ GPU 3D 与视频编解码引擎 / 温度，用 **ONNX 小型 GRU 策略模型 + 6 类专项负载识别 + Rust 在线微调** 在用户设定的区间内自动选择 1–5 档功耗策略，经 Windows 电源模式叠加层与进程 EcoQoS 落地。**单进程、无 Electron、无本地端口、数据全部保存在本机。**
 
 </div>
 
@@ -33,7 +33,7 @@
 <td width="50%"><img src="docs/screenshot-settings.png" alt="设置与插件" /></td>
 </tr>
 <tr>
-<td align="center"><sub>ONNX LSTM + 在线微调状态 · 5 档输出概率 · 重置在线模型</sub></td>
+<td align="center"><sub>ONNX GRU + 在线微调 · 负载识别 · 概率/原因/贡献/决策历史 · 重置</sub></td>
 <td align="center"><sub>托盘/主题/采样周期 · 数据后端 · 插件清单与告警</sub></td>
 </tr>
 </table>
@@ -43,14 +43,15 @@
 
 ## ✨ 核心特性
 
-- **📊 实时总览**：NPU 利用率、CPU 封装功耗（RAPL Package，与 LibreHardwareMonitor 的 CPU Package 同源）、系统热区温度、CPU 利用率、电池/接电状态，默认每秒刷新（周期可调 250 ms–10 s）；统计条在窄窗口自动变为 2×2 网格。
+- **📊 实时总览**：NPU 利用率、CPU 封装功耗（RAPL Package，与 LibreHardwareMonitor 的 CPU Package 同源）、GPU 3D / 视频编解码引擎利用率、系统热区温度、CPU 利用率、电池/接电状态，默认每秒刷新（周期可调 250 ms–10 s）；统计条在窄窗口自动变为 2×2 网格。
 - **⚡ 正确的功耗口径**：直接把 PDH `Energy Meter` 暴露的 RAPL 域拆成 **CPU 封装 Package / CPU 核心 PP0 / 核显·非核心 PP1 / 内存 DRAM** 四项展示，不再把 DRAM 误当封装功耗；无需内核驱动即可读取。
 - **🎚 5 档功耗控制**：1 极省电 → 2 省电 → 3 均衡 → 4 性能 → 5 满血。
-  - **智能模式**：ONNX LSTM 小模型根据负载、温度、供电状态与用户偏好自动选档，输出永远不越过你设定的区间。
+  - **智能模式**：ONNX GRU 小模型根据 6 类负载识别（空闲 / 轻办公 / NPU 推理 / 视频编解码 / 游戏图形 / 编译渲染）、温度、供电状态与用户偏好自动选档（均衡倾向），输出永远不越过你设定的区间。
   - **手动模式**：「功耗」页点击任意档位立即切到手动并生效，同时把这次选择作为个性化反馈样本交给在线模型。
-- **🧠 小模型 + 在线学习**：随包内置 7.5 KB 的 LSTM 骨干（10 维特征 → 16 维隐状态）+ Rust 实现的策略头；运行时只微调最后一层（SGD + 经验回放），权重持久化到本地。模型不可用/预热期自动回退规则启发式并告警。
+- **🧠 小模型 + 在线学习**：随包内置 6.3 KB 的 GRU 骨干（14 维特征 → 16 维隐状态）+ Rust 实现的策略头；运行时只微调最后一层（SGD），**手动纠正是强标签立即学习**（1.5× 学习率 / 权重 1.5，写入经验回放并开启 20 个周期定向学习），**自动决策只作弱反馈**（权重 0.25，手动后升至 0.45）；权重持久化到本地，可一键重置回离线初值。模型不可用/预热期自动回退规则启发式并告警。
+- **🔍 可解释性**：模型页展示 5 档概率、文字决策原因、Top-6 输入特征贡献（权重差 × 特征值）、当前负载类型与 4 路信号、最近 24 次决策历史、微调前后参数漂移 ‖ΔW‖ 与 Loss 起始→当前变化。
 - **🛡 安全护栏**：温度墙硬保护（默认 80 °C，触顶强制 1 档并告警）、有负载时性能下限（默认 3 档）、智能区间夹紧、异常自动回退。
-- **🖥 不劫持显示设置**：为承载 Windows 电源模式叠加层临时切到“平衡”方案时，会把当前方案的屏幕亮度与关屏超时复制过去（退出时写回平衡方案原值），启动、切换档位与退出都不会改变屏幕亮度。
+- **🖥 电源子设置保护**：为承载 Windows 电源模式叠加层临时切到“平衡”方案时，会把当前方案的白名单子设置（显示/视频 9 项、睡眠 10 项、处理器 95 项、硬盘 10 项、电池 4 项、PCIe 1 项、电源按钮/机盖 6 项）全部复制到平衡方案（本机实测 135 项），退出切回原方案后写回平衡方案全部原始值；复制与恢复均写入 JSONL 日志。启动、切换档位与退出都不会改变屏幕亮度、睡眠/关盘时间或处理器电源策略。
 - **🖥 系统托盘常驻**：关闭窗口默认最小化到托盘，可在设置改为直接退出；支持开机自启（`HKCU\...\Run`，无需管理员）；退出时**自动恢复**原始电源方案与叠加层。
 - **🎨 Miuix 界面**：Compose Multiplatform + `top.yukonga.miuix.kmp`（Miuix 的 Switch / Slider / RangeSlider 等组件），界面语言对齐 **CTFkit 最初版本（v1.8）**：纯黑背景 + 深灰圆角卡片 + 彩色圆角徽标、居中标题顶栏 + 左侧四页导航（总览 / 功耗 / 模型 / 设置）、深色 / 浅色主题（可跟随系统）。
 - **🧩 通用插件框架**：统一清单（manifest）+ 生命周期（`tick` / `feedback` / `stop` / `command`）；首个插件 `npu.power`，在「设置 → 插件」卡片中展示能力与可控旋钮。
@@ -59,7 +60,7 @@
 
 ## 📥 安装与运行
 
-1. 到 [Releases](../../releases/latest) 下载 **`NPUTune-0.1.1.msi`**。
+1. 到 [Releases](../../releases/latest) 下载 **`NPUTune-0.2.0.msi`**。
 2. 双击安装（按用户安装，无需管理员权限；安装向导中可**自选安装目录**），自动创建开始菜单与桌面快捷方式。
 3. 从开始菜单或桌面启动 **NPUTune**，窗口打开后即可看到实时数据；关闭窗口默认收进托盘，右键托盘图标可显示主面板或退出。
 
@@ -76,7 +77,7 @@
 | 手动选档 | 「功耗」页 5 个档位按钮（1 极省电 … 5 满血）；点击即切手动并立即生效 |
 | 限定智能可调范围 | 「功耗」页「智能模式可调区间」双滑块（1–5 档） |
 | 调温度墙 / 性能下限 | 「功耗」页对应滑块：温度墙 55–100 °C，性能下限 1–5 档 |
-| 查看模型状态 / 重置在线模型 | 左侧栏「模型」：ONNX 状态、样本/梯度/回放/Loss、5 档输出概率 |
+| 查看模型状态 / 解释 / 重置 | 左侧栏「模型」：GRU 状态、手动强/自动弱样本与更新、Loss/参数漂移、负载识别、5 档概率与原因、特征贡献、决策历史、重置按钮 |
 | 托盘常驻 / 自启 / 主题 / 采样周期 / 后端 / 告警 | 左侧栏「设置」 |
 | 开关智能调整 | 「总览 → 智能调节」右上角开关；手动选档后可在「功耗 → 手动档位」右上角点「切回智能模式」 |
 
@@ -88,7 +89,7 @@
 | 3 | 平衡 | 默认均衡 |
 | 4 / 5 | 最佳性能 | 放开性能 |
 
-> ⚠️ **关于电源方案的实测说明**：Windows 的叠加层只在基础电源方案为「平衡」时生效。若你原本用的是「卓越性能」等方案，NPUTune 会在调档期间临时把基础方案切到「平衡」来承载叠加层，并在退出时自动恢复原方案（即使原方案被系统删掉也会用模板重建）。面板上有明确提示，不会悄悄改动。
+> ⚠️ **关于电源方案的实测说明**：Windows 的叠加层只在基础电源方案为「平衡」时生效。若你原本用的是「卓越性能」等方案，NPUTune 会在调档期间临时把基础方案切到「平衡」来承载叠加层，并把当前方案的显示/睡眠/处理器/硬盘/电池/PCIe/按钮子设置复制过去，退出时自动恢复原方案并写回平衡方案原始子设置（即使原方案被系统删掉也会用模板重建）。面板上有明确提示，复制/恢复记录写入日志。
 >
 > 同时会对持有 NPU 活动实例的进程施加 EcoQoS，退出时恢复。
 
@@ -96,9 +97,9 @@
 
 ```mermaid
 flowchart LR
-    A[NPU 利用率<br/>CPU 封装功耗 / 温度<br/>CPU / 供电 / 电池<br/>区间 / 负载类型] -->|10 维特征| B[ONNX LSTM 骨干<br/>hidden=16 · 7.5 KB]
-    B -->|16 维隐特征| C[Rust 策略头<br/>20 → 5 线性 + softmax]
-    D[4 维状态特征] --> C
+    A[NPU / CPU / GPU 3D / 视频引擎<br/>封装功耗 / 温度 / 供电 / 电池<br/>区间 / 6 类负载识别] -->|14 维特征| B[ONNX GRU 骨干<br/>hidden=16 · 6.3 KB]
+    B -->|16 维隐特征| C[Rust 策略头<br/>16+14 → 5 线性 + softmax]
+    D[14 维状态特征] --> C
     C --> E[1–5 档决策]
     E --> F[区间夹紧 · 温度墙 · 性能下限]
     F --> G[电源模式叠加层 + EcoQoS]
@@ -106,8 +107,8 @@ flowchart LR
     I[模型异常/预热] --> J[规则启发式回退] --> F
 ```
 
-- **离线预训练**（`python/make_model.py` + `train_offline.py`）：用合成状态样本生成 LSTM 骨干，再以启发式目标档位训练最后一层（20 → 5），权重导出到 `assets/last_layer_init.json`。
-- **在线微调**（`rust/.../model/mod.rs`）：只更新最后一层，带经验回放；学习率默认 0.03。
+- **离线预训练**（`python/make_model.py` + `train_offline.py`）：生成 GRU 骨干；用 6 类负载场景的合成状态样本 + 均衡倾向启发式训练最后一层（30 → 5），合成集准确率 84.9%，权重导出到 `assets/last_layer_init.json`。
+- **在线微调**（`rust/.../model/mod.rs`）：只更新最后一层；手动纠正强标签立即 SGD（lr×1.5、权重 1.5）并进入 64 条经验回放，自动决策弱反馈权重 0.25（手动后 20 周期 0.45）；学习率默认 0.03。\n- **负载识别**（`controller.rs`）：依据 NPU/CPU/GPU 3D/视频编解码利用率识别 6 类场景，规则目标：空闲→区间最低档、轻办公→2 档、视频编解码→3 档、游戏图形/编译渲染→至少 4 档、NPU 推理按负载与性能下限，再叠加非插电/低电量降档与温度墙保护。
 - **来源透明**：快照 `source` 字段会标明当前决策来源：`model` / `heuristic` / `heuristic-no-model` / `warmup`。
 - **隐私**：不联网、不上传；所有数据留在 `%APPDATA%\NPUTune\`。
 
@@ -123,7 +124,7 @@ NPUTune/
 ├── app/                 Compose Multiplatform + Miuix 桌面前端
 ├── rust/crates/nputune-core/
 │   ├── src/             engine / plugin / controller / model / backend(windows,mock) / jni_api
-│   └── assets/          nputune_lstm_h16.onnx · last_layer_init.json
+│   └── assets/          nputune_gru_h16.onnx · last_layer_init.json
 ├── python/              模型生成与离线预训练脚本
 ├── scripts/             build.ps1 · make_icon.ps1 · JniSmoke.java
 ├── docs/                架构设计 · Windows 接口调研 · 截图
@@ -140,7 +141,7 @@ NPUTune/
 | NPU 利用率 | ✅ 可读 | PDH `GPU Engine` 的 `engtype_neural` 实例（空闲时无实例 → 0%） |
 | CPU 封装 / 核心 / 核显 / 内存功耗 | ✅ 可读 | PDH `Energy Meter`（RAPL，mW）：`rapl_package0_pkg` / `_pp0` / `_pp1` / `_dram`，按域后缀分类而非前缀 |
 | 温度 | ✅ 可读（系统热区） | PDH `Thermal Zone Information`，并非 NPU 专用温度 |
-| CPU 利用率 / 电池 / 接电 | ✅ 可读 | `GetSystemTimes` / `GetSystemPowerStatus` |
+| CPU 利用率 / 电池 / 接电 | ✅ 可读 | `GetSystemTimes` / `GetSystemPowerStatus` |\n| GPU 3D / 视频编解码引擎利用率 | ✅ 可读 | 同 `GPU Engine` 的 `engtype_3D` 与 `engtype_VideoDecode/VideoEncode/VideoProcessing` 实例 |
 | NPU 专用功耗、频率 | ❌ 无公开接口 → 显示 N/A | 仅 Intel PMT 遥测，Windows 无公开协议 |
 | DRAM 功耗 | ✅ 可读（本机约 0.1–0.3 W） | 同 `Energy Meter` 的 `rapl_package0_dram` |
 | 调 NPU 功耗上限（直接写） | ❌ 无公开接口 | IGCL 仅 GPU，IPF/DTT 无 NPU 参与者 |
@@ -167,7 +168,7 @@ pwsh -File scripts\build.ps1
 **产物**：
 
 - `dist\app-image\NPUTune\NPUTune.exe`（免安装目录版）
-- `dist\NPUTune-0.1.1.msi`（安装包）
+- `dist\NPUTune-0.2.0.msi`（安装包）
 
 **开发期直接跑**：把 `app\build\libs\nputune-app.jar`、`nputune_core.dll`、`onnxruntime.dll` 放同一目录，设置 `NPUTUNE_ORT_DLL` 后 `java -jar nputune-app.jar`（或直接运行同目录的 `NPUTune.exe`）。
 
@@ -175,8 +176,8 @@ pwsh -File scripts\build.ps1
 
 | 项目 | 结果 |
 | --- | --- |
-| `cargo test --release`（控制器 5 / 模型 3 / 引擎 3 / RAPL 分类 1） | **12 passed, 0 failed**（1 ignored 真机冒烟） |
-| `cargo test --release real_backend_smoke -- --ignored --nocapture`（真机 Core Ultra 7 256V） | **通过**：空闲 `package=8.48W cores=5.52W graphics=0.10W dram=0.12W`（真实负载波动约 2.7–15.6 W，峰值约 27 W）；叠加层切换 1→5→restore 正常 |
+| `cargo test --release`（控制器/模型/引擎/RAPL 共 15 个测试，14 个默认运行 + 1 个真机冒烟） | **14 passed, 0 failed**（1 ignored 真机冒烟） |
+| `cargo test --release real_backend_smoke -- --ignored --nocapture`（真机 Core Ultra 7 256V） | **通过**：复制原方案 135 项子设置到平衡（127 项逐项一致，8 项隐藏处理器性能项由 Windows 叠加层动态接管），叠加层切换 1→5、亮度保持 30%/3600s；退出恢复原方案并写回 135/135 项，平衡方案写回 135/135 项、0 项差异 |
 | `scripts/JniSmoke.java`（真实 DLL） | **通过**：版本、真实后端、模型加载、手动档位、非法参数拒绝、智能模式、退出恢复 |
 | jpackage app-image 启动 | **通过**：窗口标题、实时数据、`source=model`、日志落盘 |
 | 新版界面（总览 / 功耗 / 模型 / 设置）真机截图与模拟后端验证 | **通过**：四页渲染、深/浅主题、手动/智能切换与模型概率图 |
@@ -192,7 +193,7 @@ pwsh -File scripts\build.ps1
 | `%APPDATA%\NPUTune\config.json` | 用户设置（模式、档位、区间、温度墙、主题、托盘等） |
 | `%APPDATA%\NPUTune\logs\nputune.jsonl` | 采样与决策日志（关闭「写入采样日志」即停写；5 MB 轮转 `.1`） |
 | `%APPDATA%\NPUTune\model_last_layer.json` | 在线微调后的策略头权重（可「重置在线模型」） |
-| `%APPDATA%\NPUTune\nputune_lstm_h16.onnx` | 首次启动释放的模型骨干 |
+| `%APPDATA%\NPUTune\nputune_gru_h16.onnx` | 首次启动释放的 GRU 模型骨干 |
 
 ## 🧩 二次开发 / 新插件
 

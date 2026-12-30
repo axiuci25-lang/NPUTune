@@ -1,10 +1,12 @@
 //! 插件框架：统一清单（manifest）、生命周期（tick/feedback/stop）与命令路由。
 //! 当前内置第一个插件 `npu.power`（NPU 功耗面板），后续插件只需实现 Plugin trait 并注册进 PluginManager。
 
-use crate::backend::Sample;
+use crate::backend::{now_ms, Sample};
 use crate::config::Config;
-use crate::controller::{build_features, heuristic_level, temp_or_default, HeuristicState};
-use crate::model::{ModelStatus, PolicyModel};
+use crate::controller::{
+    build_features, feature_raw_values, heuristic_level, temp_or_default, HeuristicState, LoadClass,
+};
+use crate::model::{DecisionRecord, ModelStatus, PolicyModel};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -120,7 +122,12 @@ impl NpuPowerPlugin {
             last_decision: None,
         };
         if let Some(err) = plugin.model_error.clone() {
-            plugin.push_alert_internal(crate::backend::now_ms(), "warn", &format!("ONNX 小模型不可用，已自动回退纯规则策略：{err}"), true);
+            plugin.push_alert_internal(
+                now_ms(),
+                "warn",
+                &format!("ONNX 小模型不可用，已自动回退纯规则策略：{err}"),
+                true,
+            );
         }
         plugin
     }
@@ -157,15 +164,18 @@ impl Plugin for NpuPowerPlugin {
             id: PLUGIN_ID.into(),
             name: "NPU 功耗面板".into(),
             version: crate::APP_VERSION.into(),
-            description: "实时展示 NPU 利用率、CPU Package 封装功耗（RAPL PKG）与温度，并用 ONNX 小型 LSTM 策略模型智能选择功耗档位；档位通过 Windows 电源模式与 NPU 活跃进程效率模式落地。".into(),
+            description: "实时展示 NPU 利用率、CPU Package 封装功耗（RAPL PKG）、GPU/视频引擎负载与温度，并用 ONNX 小型 GRU 策略模型结合 6 类负载识别智能选择功耗档位；档位通过 Windows 电源模式与 NPU 活跃进程效率模式落地。".into(),
             capabilities: vec![
                 "telemetry:npu_util".into(),
                 "telemetry:package_power".into(),
                 "telemetry:temperature".into(),
+                "telemetry:gpu_video_engine".into(),
                 "control:power_overlay".into(),
                 "control:process_ecoqos".into(),
                 "policy:heuristic".into(),
-                "policy:onnx_lstm_online".into(),
+                "policy:load_classifier".into(),
+                "policy:onnx_gru_online".into(),
+                "policy:explainable".into(),
             ],
             knobs: vec![
                 "Windows 电源模式叠加层（节能 / 平衡 / 性能）".into(),
@@ -175,7 +185,8 @@ impl Plugin for NpuPowerPlugin {
     }
 
     fn tick(&mut self, sample: &Sample, cfg: &Config, smart: bool) -> PluginDecision {
-        let ts = if sample.ts_ms > 0 { sample.ts_ms } else { crate::backend::now_ms() };
+        let ts = if sample.ts_ms > 0 { sample.ts_ms } else { now_ms() };
+        let load = LoadClass::from_sample(sample);
         let heuristic = heuristic_level(sample, cfg, &mut self.heuristic);
         let mut new_alerts: Vec<Alert> = Vec::new();
         let mut pending_alerts: Vec<(String, String, bool)> = Vec::new();
@@ -187,7 +198,8 @@ impl Plugin for NpuPowerPlugin {
 
         if let Some(model) = self.model.as_mut() {
             let features = build_features(sample, cfg);
-            match model.infer(&features) {
+            let raw = feature_raw_values(sample, cfg);
+            match model.infer(&features, &raw) {
                 Ok(out) => {
                     let clamped = out.suggested_level.clamp(cfg.min_level, cfg.max_level);
                     model_suggested = Some(clamped);
@@ -210,13 +222,49 @@ impl Plugin for NpuPowerPlugin {
                         source = "thermal-guard".into();
                         pending_alerts.push((
                             "warn".into(),
-                            format!("温度 {:.1}°C 超过温度墙 {:.0}°C 达 5°C 以上，已强制降至最低档", temp, cfg.temp_wall_c),
+                            format!(
+                                "温度 {:.1}°C 超过温度墙 {:.0}°C 达 5°C 以上，已强制降至最低档",
+                                temp, cfg.temp_wall_c
+                            ),
                             false,
                         ));
                     }
 
-                    // 在线微调：用启发式目标作为教师信号；手动模式下也持续学习
-                    model.online_update(&features, heuristic, cfg.model_learning_rate);
+                    let mut reason = if warmup {
+                        format!(
+                            "模型预热中（{} 次更新 / 需 {} 次），暂用规则目标：{}",
+                            model.updates, WARMUP_TICKS, out.reason
+                        )
+                    } else if clamped != out.suggested_level {
+                        format!(
+                            "{}；模型建议 {} 档超出区间 {}–{}，夹紧为 {} 档",
+                            out.reason, out.suggested_level, cfg.min_level, cfg.max_level, clamped
+                        )
+                    } else {
+                        out.reason.clone()
+                    };
+                    if source == "thermal-guard" {
+                        reason = format!(
+                            "热保护优先：热区 {:.1}°C ≥ 温度墙 {:.0}°C + 5°C，强制压到区间最低 {} 档（原 {}）",
+                            temp, cfg.temp_wall_c, cfg.min_level, out.reason
+                        );
+                    }
+                    reason.push_str(&format!("；负载识别：{}（{}）", load.name(), load.hint()));
+                    model.set_last_reason(reason.clone());
+                    model.push_history(DecisionRecord {
+                        ts_ms: ts,
+                        level,
+                        source: source.clone(),
+                        heuristic,
+                        model_suggested,
+                        probs: out.probs.iter().map(|v| (v * 1000.0).round() / 1000.0).collect(),
+                        reason,
+                        load_name: load.name().to_string(),
+                        manual: !smart,
+                    });
+
+                    // 在线微调：自动决策只作为弱教师反馈；用户手动纠正由 feedback() 以强标签学习
+                    model.auto_update(&features, heuristic, cfg.model_learning_rate);
                     model_status = Some(model.status(true, WARMUP_TICKS, None));
                 }
                 Err(e) => {
@@ -237,16 +285,28 @@ impl Plugin for NpuPowerPlugin {
             if let Some(m) = self.model_error.clone() {
                 model_status = Some(ModelStatus {
                     ready: false,
-                    version: "lstm-h16-v1".into(),
-                    backbone: "ONNX LSTM(16) + Rust 线性输出层在线微调".into(),
+                    version: "gru-h16-v2".into(),
+                    backbone: "ONNX GRU(16) + Rust 线性输出层在线微调".into(),
                     warmup: false,
                     samples: 0,
                     updates: 0,
+                    manual_samples: 0,
+                    auto_samples: 0,
+                    updates_manual: 0,
+                    updates_auto: 0,
                     replay_size: 0,
                     loss_ema: 0.0,
+                    loss_start: 0.0,
+                    loss_delta: 0.0,
+                    last_loss: 0.0,
                     infer_us: 0.0,
                     last_probs: vec![],
-                    last_loss: 0.0,
+                    param_drift: 0.0,
+                    reset_count: 0,
+                    manual_boost_ticks: 0,
+                    last_reason: String::new(),
+                    last_contributions: vec![],
+                    history: vec![],
                     error: Some(m),
                 });
             }
@@ -264,9 +324,29 @@ impl Plugin for NpuPowerPlugin {
     }
 
     fn feedback(&mut self, sample: &Sample, cfg: &Config, manual_level: u8) {
+        let load = LoadClass::from_sample(sample);
+        let heuristic_prev = self.last_decision.as_ref().map(|d| d.3).unwrap_or(manual_level);
         if let Some(model) = self.model.as_mut() {
             let features = build_features(sample, cfg);
-            model.record_feedback(&features, manual_level);
+            model.manual_feedback(&features, manual_level, cfg.model_learning_rate);
+            let st = model.status(true, WARMUP_TICKS, None);
+            let reason = format!(
+                "用户手动选择 {} 档：已作为强标签立即微调输出层（后续 {} 个周期定向学习）",
+                crate::model::level_name(manual_level),
+                st.manual_boost_ticks
+            );
+            model.set_last_reason(reason.clone());
+            model.push_history(DecisionRecord {
+                ts_ms: now_ms(),
+                level: manual_level,
+                source: "manual".into(),
+                heuristic: heuristic_prev,
+                model_suggested: None,
+                probs: st.last_probs.iter().map(|v| (v * 1000.0).round() / 1000.0).collect(),
+                reason,
+                load_name: load.name().to_string(),
+                manual: true,
+            });
         }
     }
 

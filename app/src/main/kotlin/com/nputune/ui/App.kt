@@ -15,6 +15,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -573,10 +574,11 @@ fun NpuTuneApp(exePath: String, dataDir: String) {
                                         Txt("操作失败：$errorText", color = palette.danger, size = 13)
                                     }
                                 }
+                                val pageScroll = remember(tab) { ScrollState(0) }
                                 Column(
                                     modifier = Modifier
                                         .fillMaxSize()
-                                        .verticalScroll(rememberScrollState())
+                                        .verticalScroll(pageScroll)
                                         .padding(end = 4.dp, bottom = 8.dp),
                                     verticalArrangement = Arrangement.spacedBy(14.dp),
                                 ) {
@@ -607,7 +609,7 @@ fun NpuTuneApp(exePath: String, dataDir: String) {
 @Composable
 private fun AppTopBar(snap: JsonObject?) {
     val p = LocalPalette.current
-    val version = snap?.str("version", "0.1.1") ?: "0.1.1"
+    val version = snap?.str("version", "0.2.0") ?: "0.2.0"
     Column(
         Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -787,11 +789,14 @@ private fun OverviewPage(s: JsonObject, history: List<HistoryPoint>, exePath: St
     val suggested = level?.intOrNull("model_suggested")
     val ac = sys?.bool("on_ac") ?: true
     val bat = sys?.dblOrNull("battery_pct")
+    val load = s.objOrNull("load")
+    val loadName = load?.str("name", "—") ?: "—"
+    val loadHint = load?.str("hint", "") ?: ""
 
     PageHeader(
         eyebrow = "Overview",
         title = "实时总览",
-        subtitle = "NPU 利用率、CPU 封装功耗（RAPL Package）与系统热区温度；小模型在设定区间内自动选档，经 Windows 电源模式与进程效率模式落地。",
+        subtitle = "NPU / CPU 封装功耗（RAPL Package）/ GPU 与视频引擎负载 / 热区温度；GRU 小模型结合 6 类负载识别在设定区间内自动选档，经 Windows 电源模式与进程效率模式落地。",
     )
 
     StatusStrip(s)
@@ -842,7 +847,7 @@ private fun OverviewPage(s: JsonObject, history: List<HistoryPoint>, exePath: St
                             Pill(if (mode == "smart") "运行中" else "已暂停", color = if (mode == "smart") p.success else p.subText)
                         }
                         Spacer(Modifier.height(4.dp))
-                        Txt("小模型（ONNX LSTM + 在线微调）按负载 / 温度 / 供电自动选档", color = p.subText, size = 12)
+                        Txt("小模型（ONNX GRU + 在线微调）按负载类型 / 温度 / 供电自动选档", color = p.subText, size = 12)
                     }
                     Spacer(Modifier.width(12.dp))
                     SmartModeSwitch(checked = mode == "smart") { checked ->
@@ -864,6 +869,7 @@ private fun OverviewPage(s: JsonObject, history: List<HistoryPoint>, exePath: St
                 }
                 Spacer(Modifier.height(14.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Pill("负载 ${loadName}", p.accent)
                     Pill("规则目标 ${LEVEL_NAMES[heuristic] ?: heuristic}", p.subText)
                     Pill(if (suggested != null) "模型建议 ${LEVEL_NAMES[suggested] ?: suggested}" else "模型建议 N/A", p.accent2)
                     if (!npuPresent) Pill("未检测到 NPU", p.warning)
@@ -877,12 +883,21 @@ private fun OverviewPage(s: JsonObject, history: List<HistoryPoint>, exePath: St
                         Spacer(Modifier.width(8.dp))
                         Txt(
                             if (model.bool("ready")) {
-                                "ONNX 模型就绪" + (topIdx?.let { " · 最高概率 ${LEVEL_NAMES[it + 1] ?: ""} ${String.format(Locale.US, "%.0f%%", probs[it] * 100)}" } ?: "")
+                                "ONNX GRU 就绪" + (topIdx?.let { " · 最高概率 ${LEVEL_NAMES[it + 1] ?: ""} ${String.format(Locale.US, "%.0f%%", probs[it] * 100)}" } ?: "")
                             } else "模型未就绪（回退规则引擎）",
                             color = p.subText,
                             size = 12,
                         )
                     }
+                    val reason = model.str("last_reason", "")
+                    if (reason.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Txt("决策原因：$reason", color = p.subText, size = 12, lineHeight = 18.sp)
+                    }
+                }
+                if (loadHint.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Txt("负载识别：$loadName · $loadHint", color = p.placeholder, size = 11, lineHeight = 16.sp)
                 }
             }
         }
@@ -1293,10 +1308,12 @@ private fun PowerControls(s: JsonObject, level: JsonObject, onSend: (JsonObject)
 private fun ModelPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
     val p = LocalPalette.current
     val model = s.objOrNull("model")
+    val sys = s.objOrNull("system")
+    val load = s.objOrNull("load")
     PageHeader(
         eyebrow = "Model",
         title = "算法小模型",
-        subtitle = "ONNX 小型 LSTM 骨干（hidden=16，约 7.5 KB）+ Rust 输出层在线 SGD 微调；模型冷启动期间由规则引擎兜底，异常时自动回退默认并告警。",
+        subtitle = "ONNX 小型 GRU 骨干（hidden=16，约 6.3 KB）+ Rust 输出层在线 SGD 微调；6 类专项负载识别；手动纠正是强标签立即学习，自动决策只作弱反馈。",
     )
     if (model == null) {
         TechCard(modifier = Modifier.fillMaxWidth()) {
@@ -1316,9 +1333,12 @@ private fun ModelPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
                     Pill(if (ready) "ONNX Runtime 就绪" else "未就绪", if (ready) p.success else p.danger)
                     Pill(model.str("version", "?"), p.accent)
                     if (warmup) Pill("预热中 · 规则兜底", p.warning)
+                    if (model.int("manual_boost_ticks", 0) > 0) {
+                        Pill("手动强反馈定向学习中 · 剩 ${model.int("manual_boost_ticks", 0)} 周期", p.accent2)
+                    }
                 }
                 Spacer(Modifier.height(10.dp))
-                Txt(model.str("backbone", "LSTM 骨干 + 在线可训练输出层"), color = p.text, size = 14, weight = FontWeight.Medium)
+                Txt(model.str("backbone", "ONNX GRU(16) + Rust 线性输出层在线微调"), color = p.text, size = 14, weight = FontWeight.Medium)
                 model.str("error", "").takeIf { it.isNotEmpty() }?.let {
                     Spacer(Modifier.height(6.dp))
                     Txt("模型错误：$it", color = p.danger, size = 12)
@@ -1329,18 +1349,57 @@ private fun ModelPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
         Spacer(Modifier.height(16.dp))
         Box(Modifier.fillMaxWidth().height(1.dp).background(p.cardBorder.copy(alpha = 0.7f)))
         Spacer(Modifier.height(14.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(28.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(30.dp)) {
             MiniStat("在线样本", "${model.int("samples", 0)}", p.accent)
-            MiniStat("梯度更新", "${model.int("updates", 0)}", p.accent2)
+            MiniStat("手动强样本", "${model.int("manual_samples", 0)}", p.success)
+            MiniStat("自动弱样本", "${model.int("auto_samples", 0)}", p.subText)
+            MiniStat("梯度更新（强 / 弱）", "${model.int("updates_manual", 0)} / ${model.int("updates_auto", 0)}", p.accent2)
             MiniStat("经验回放", "${model.int("replay_size", 0)}/64", p.success)
+        }
+        Spacer(Modifier.height(14.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(30.dp)) {
+            val lossStart = model.dblOrNull("loss_start") ?: 0.0
+            val lossNow = model.dblOrNull("loss_ema") ?: 0.0
+            val lossDelta = model.dblOrNull("loss_delta") ?: 0.0
+            MiniStat("Loss 起始 → 当前", "${fmt(lossStart, 3)} → ${fmt(lossNow, 3)}（${if (lossDelta <= 0) "" else "+"}${fmt(lossDelta, 3)}）", if (lossDelta <= 0) p.success else p.warning)
+            MiniStat("参数漂移 ‖ΔW‖", fmt(model.dblOrNull("param_drift"), 4), p.warning)
             MiniStat("推理耗时", "${fmt(model.dblOrNull("infer_us"), 0)} µs", p.warning)
-            MiniStat("Loss 均值", fmt(model.dblOrNull("loss_ema"), 4), p.subText)
-            MiniStat("最近 Loss", fmt(model.dblOrNull("last_loss"), 4), p.subText)
+            MiniStat("重置次数", "${model.int("reset_count", 0)}", p.subText)
         }
     }
 
     TechCard(modifier = Modifier.fillMaxWidth()) {
-        SectionHeader("输出层 5 档概率", "离线预训练初值 + Rust 在线 SGD 微调；概率最高的一档进入候选，再受区间与温度墙硬约束")
+        SectionHeader("负载识别（专项场景）", "输入来自 NPU / CPU / GPU 3D / 视频编解码引擎利用率，6 类场景进入 GRU 特征并影响规则档位")
+        Spacer(Modifier.height(14.dp))
+        val curClass = load?.int("class", 0) ?: 0
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            ColorBadge("LD", p.accent2, 38.dp)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Txt("当前负载：${load?.str("name", "—") ?: "—"}", color = p.accent, size = 16, weight = FontWeight.SemiBold)
+                Spacer(Modifier.height(3.dp))
+                Txt(load?.str("hint", "") ?: "", color = p.subText, size = 12, lineHeight = 18.sp)
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+            load?.arr("classes")?.forEach { e ->
+                val o = e as? JsonObject ?: return@forEach
+                val on = o.int("class", -1) == curClass
+                Pill(o.str("name", "?"), if (on) p.accent else p.placeholder)
+            }
+        }
+        Spacer(Modifier.height(14.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(28.dp)) {
+            MiniStat("NPU 利用率", "${fmt(s.objOrNull("npu")?.dblOrNull("util_pct"), 1)}%", p.accent)
+            MiniStat("CPU 利用率", "${fmt(sys?.dblOrNull("cpu_pct"), 1)}%", p.accent2)
+            MiniStat("GPU 3D 引擎", if (sys?.dblOrNull("gpu_3d_pct") == null) "N/A" else "${fmt(sys?.dblOrNull("gpu_3d_pct"), 1)}%", p.warning)
+            MiniStat("视频编解码引擎", if (sys?.dblOrNull("video_codec_pct") == null) "N/A" else "${fmt(sys?.dblOrNull("video_codec_pct"), 1)}%", p.success)
+        }
+    }
+
+    TechCard(modifier = Modifier.fillMaxWidth()) {
+        SectionHeader("输出层 5 档概率与决策原因", "离线预训练初值 + Rust 在线 SGD 微调；概率最高的一档进入候选，再受用户区间与温度墙硬约束")
         Spacer(Modifier.height(16.dp))
         val probs = model.arr("last_probs").mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toDoubleOrNull() }
         if (probs.size == 5) {
@@ -1369,7 +1428,87 @@ private fun ModelPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
             Txt("暂无概率输出（等待模型完成一次推理）", color = p.subText, size = 12)
         }
         Spacer(Modifier.height(16.dp))
-        Txt("说明：模型学习的是「离线规则启发式」的选档策略，再用你的手动选择做在线个性化纠偏；权重只在内存中微调，重启后回到预训练初值。", color = p.placeholder, size = 11, lineHeight = 17.sp)
+        Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.surfaceHigh).padding(horizontal = 14.dp, vertical = 12.dp)) {
+            Column {
+                Txt("最近一次决策原因", color = p.subText, size = 11)
+                Spacer(Modifier.height(5.dp))
+                Txt(model.str("last_reason", "—").ifBlank { "—" }, color = p.text, size = 13, lineHeight = 20.sp)
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+        Txt("说明：GRU 输出层学习的是「离线规则启发式 + 6 类负载识别」的选档策略，再用你的手动选择做在线个性化纠偏；模型权重会保存到本地，重置后回到预训练初值。", color = p.placeholder, size = 11, lineHeight = 17.sp)
+    }
+
+    val contributions = model.arr("last_contributions")
+    TechCard(modifier = Modifier.fillMaxWidth()) {
+        SectionHeader("输入特征与贡献（可解释性）", "贡献 = 最高概率档位相对其余档位平均的权重差 × 特征值；正值推动该档，负值拉低该档")
+        Spacer(Modifier.height(14.dp))
+        if (contributions.isEmpty()) {
+            Txt("暂无贡献数据（等待模型完成一次推理）", color = p.subText, size = 12)
+        } else {
+            val rows = contributions.mapNotNull { it as? JsonObject }
+            val maxAbs = rows.maxOfOrNull { kotlin.math.abs(it.dbl("contribution", 0.0)) }?.coerceAtLeast(1e-6) ?: 1.0
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                rows.forEach { o ->
+                    val c = o.dbl("contribution", 0.0)
+                    val color = if (c >= 0) p.accent2 else p.warning
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Txt(o.str("label", "?"), color = p.text, size = 12, modifier = Modifier.width(126.dp), maxLines = 1)
+                        Txt(o.str("value", "—"), color = p.subText, size = 12, modifier = Modifier.width(86.dp), maxLines = 1)
+                        ProgressBar(
+                            fraction = (kotlin.math.abs(c) / maxAbs).toFloat().coerceIn(0f, 1f),
+                            modifier = Modifier.weight(1f),
+                            height = 5.dp,
+                            color = color,
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Txt(
+                            (if (c >= 0) "+" else "") + String.format(Locale.US, "%.3f", c),
+                            color = color,
+                            size = 12,
+                            weight = FontWeight.Medium,
+                            modifier = Modifier.width(58.dp),
+                            textAlign = TextAlign.End,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Txt("w ${String.format(Locale.US, "%+.2f", o.dbl("weight", 0.0))}", color = p.placeholder, size = 11, modifier = Modifier.width(62.dp), textAlign = TextAlign.End)
+                    }
+                }
+            }
+        }
+    }
+
+    TechCard(modifier = Modifier.fillMaxWidth()) {
+        val hist = model.arr("history").mapNotNull { it as? JsonObject }
+        SectionHeader("决策历史（最近 ${hist.size} 次）", "时间 · 最终档位 · 来源 · 负载类型 · 概率最高档 / 原因")
+        Spacer(Modifier.height(12.dp))
+        if (hist.isEmpty()) {
+            Txt("暂无决策历史（等待采样周期）", color = p.subText, size = 12)
+        } else {
+            val fmtTime = remember { java.text.SimpleDateFormat("HH:mm:ss", Locale.US) }
+            hist.takeLast(12).reversed().forEachIndexed { idx, o ->
+                if (idx > 0) RowDivider()
+                val lvl = o.int("level", 3)
+                val src = o.str("source", "")
+                val manual = o.bool("manual")
+                Column(Modifier.fillMaxWidth().padding(vertical = 9.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Txt(fmtTime.format(java.util.Date(o.dbl("ts_ms", 0.0).toLong())), color = p.placeholder, size = 11, modifier = Modifier.width(64.dp))
+                        Txt(LEVEL_NAMES[lvl] ?: "$lvl 档", color = if (manual) p.accent2 else p.accent, size = 12, weight = FontWeight.SemiBold, modifier = Modifier.width(76.dp))
+                        Txt(SOURCE_NAMES[src] ?: src.ifBlank { "—" }, color = p.text, size = 12, modifier = Modifier.width(128.dp), maxLines = 1)
+                        Txt(o.str("load_name", "—"), color = p.subText, size = 11, maxLines = 1)
+                        Spacer(Modifier.weight(1f))
+                        val probs = o.arr("probs").mapNotNull { pr -> (pr as? kotlinx.serialization.json.JsonPrimitive)?.content?.toDoubleOrNull() }
+                        val topIdx = probs.indices.maxByOrNull { probs[it] }
+                        if (topIdx != null) {
+                            Txt("P最高 ${(topIdx + 1)}档 ${String.format(Locale.US, "%.0f%%", probs[topIdx] * 100)}", color = p.subText, size = 11, maxLines = 1)
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Txt(o.str("reason", ""), color = p.subText, size = 11, lineHeight = 16.sp, maxLines = 2)
+                }
+            }
+        }
     }
 }
 
@@ -1459,7 +1598,11 @@ private fun SettingsPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
             Txt("模拟场景", color = p.text, size = 13, weight = FontWeight.Medium)
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
-                for ((key, label) in listOf("idle" to "空闲", "light" to "轻载", "heavy" to "重载", "burst" to "突发", "thermal" to "过热")) {
+                for ((key, label) in listOf(
+                    "idle" to "空闲", "office" to "轻办公", "light" to "轻载", "heavy" to "重载",
+                    "burst" to "突发", "thermal" to "过热", "video" to "视频编解码",
+                    "game" to "游戏/图形", "compile" to "编译/渲染"
+                )) {
                     ChoiceChip(label, selected = st.str("mock_scenario") == key) {
                         onSend(buildJsonObject { put("cmd", "set_mock_scenario"); put("scenario", key) })
                     }

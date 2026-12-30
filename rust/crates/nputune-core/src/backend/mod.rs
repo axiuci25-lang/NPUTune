@@ -36,6 +36,10 @@ pub struct Sample {
     /// 系统热区温度（摄氏度，来自 Windows Thermal Zone 计数器，不是 NPU 专用温度）
     pub temp_c: Option<f32>,
     pub cpu_util_pct: f32,
+    /// GPU 3D 引擎利用率（PDH GPU Engine engtype_3D，取各引擎实例最大值，%）
+    pub gpu_3d_pct: Option<f32>,
+    /// 视频编解码引擎利用率（engtype_VideoDecode / VideoEncode / VideoProcessing 的合计最大值，%）
+    pub video_codec_pct: Option<f32>,
     pub on_ac: bool,
     pub battery_pct: Option<f32>,
     pub npu_processes: Vec<ProcessNpu>,
@@ -77,6 +81,10 @@ pub trait Backend: Send {
     /// 当前模拟场景
     fn scenario(&self) -> Option<String> {
         None
+    }
+    /// 取出自上次调用以来产生的事件日志（例如电源子设置复制/恢复），由引擎写入 JSONL
+    fn drain_events(&mut self) -> Vec<String> {
+        Vec::new()
     }
 }
 

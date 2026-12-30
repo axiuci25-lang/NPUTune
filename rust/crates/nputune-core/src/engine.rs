@@ -3,6 +3,7 @@
 
 use crate::backend::{create_backend, now_ms, Action, Backend, Sample};
 use crate::config::Config;
+use crate::controller::LoadClass;
 use crate::logging::JsonlLogger;
 use crate::plugin::{Alert, NpuPowerPlugin, PluginDecision, PluginManager, PLUGIN_ID};
 use crate::APP_VERSION;
@@ -221,6 +222,8 @@ impl Engine {
         if let Err(e) = self.backend.apply(&action) {
             self.push_alert("error", &format!("应用档位 {level} 失败：{e}"), "backend");
         }
+        // 后端事件（如电源子设置复制 / 退出恢复）始终写入日志，便于事后核对
+        self.flush_backend_events();
 
         if self.cfg.log_samples {
             self.logger.append(&json!({
@@ -236,6 +239,9 @@ impl Engine {
                 "dram_power_w": sample.dram_power_w,
                 "temp_c": sample.temp_c,
                 "cpu_util_pct": sample.cpu_util_pct,
+                "gpu_3d_pct": sample.gpu_3d_pct,
+                "video_codec_pct": sample.video_codec_pct,
+                "load_class": LoadClass::from_sample(&sample).key(),
                 "on_ac": sample.on_ac,
                 "battery_pct": sample.battery_pct,
                 "overlay": action.overlay,
@@ -281,6 +287,7 @@ impl Engine {
             .iter()
             .map(|p| json!({"pid": p.pid, "name": p.name, "util_pct": p.util_pct}))
             .collect();
+        let load = LoadClass::from_sample(&sample);
 
         json!({
             "ts": now_ms(),
@@ -312,8 +319,24 @@ impl Engine {
             },
             "system": {
                 "cpu_pct": sample.cpu_util_pct,
+                "gpu_3d_pct": sample.gpu_3d_pct,
+                "video_codec_pct": sample.video_codec_pct,
                 "on_ac": sample.on_ac,
                 "battery_pct": sample.battery_pct,
+            },
+            "load": {
+                "class": load.id(),
+                "key": load.key(),
+                "name": load.name(),
+                "hint": load.hint(),
+                "classes": [
+                    {"class": 0, "key": "idle", "name": "空闲"},
+                    {"class": 1, "key": "office", "name": "轻办公"},
+                    {"class": 2, "key": "npu", "name": "NPU 推理"},
+                    {"class": 3, "key": "video", "name": "视频编解码"},
+                    {"class": 4, "key": "graphics", "name": "游戏 / 图形"},
+                    {"class": 5, "key": "compute", "name": "编译 / 渲染"}
+                ]
             },
             "mode": self.cfg.mode,
             "level": {
@@ -362,8 +385,19 @@ impl Engine {
         self.cfg.save(&self.data_dir)
     }
 
+    fn flush_backend_events(&mut self) {
+        for ev in self.backend.drain_events() {
+            self.logger.append(&json!({
+                "ts": now_ms(),
+                "event": "backend",
+                "message": ev,
+            }));
+        }
+    }
+
     fn rebuild_backend(&mut self) {
         self.backend.restore();
+        self.flush_backend_events();
         self.backend = create_backend(&self.cfg.backend, &self.cfg.mock_scenario);
     }
 
@@ -445,7 +479,9 @@ impl Engine {
             }
             "set_mock_scenario" => {
                 let sc = payload.get("scenario").and_then(|v| v.as_str()).unwrap_or("");
-                const ALLOWED: [&str; 5] = ["idle", "light", "heavy", "burst", "thermal"];
+                const ALLOWED: [&str; 9] = [
+                    "idle", "office", "light", "heavy", "burst", "thermal", "video", "game", "compile",
+                ];
                 if !ALLOWED.contains(&sc) {
                     Err(anyhow!("未知模拟场景：{sc}"))
                 } else {
@@ -527,6 +563,7 @@ impl Engine {
     pub fn shutdown(&mut self) {
         self.plugins.stop_all();
         self.backend.restore();
+        self.flush_backend_events();
         let _ = self.cfg.save(&self.data_dir);
     }
 }

@@ -39,7 +39,7 @@ impl Backend for MockBackend {
         let t = self.t();
         // 基础负载波形随场景变化
         let base_util: f32 = match self.scenario.as_str() {
-            "idle" => 1.0 + 1.5 * (t * 0.7).sin().abs(),
+            "idle" | "video" | "game" | "compile" | "office" => 1.0 + 1.2 * (t * 0.7).sin().abs(),
             "heavy" => 82.0 + 10.0 * (t * 1.3).sin(),
             "burst" => {
                 // 周期性地从空闲冲到高负载
@@ -65,17 +65,59 @@ impl Backend for MockBackend {
 
         // 档位越高：同样的负载下封装功耗越高、温度越高
         let power_scale = 0.62 + 0.13 * level; // level1=0.75 ... level5=1.27
+        // 专项负载场景：分别点亮视频编解码 / GPU 3D / CPU 重载 / 轻办公信号
+        let (gpu_3d, video, cpu_util, drive, temp_base) = match self.scenario.as_str() {
+            "video" => (
+                6.0,
+                (48.0 + 18.0 * (t * 0.8).sin().abs()).clamp(0.0, 100.0),
+                (16.0 + 6.0 * (t * 0.6).sin().abs()).clamp(0.0, 100.0),
+                46.0,
+                40.0,
+            ),
+            "game" => (
+                (58.0 + 24.0 * (t * 1.1).sin().abs()).clamp(0.0, 100.0),
+                4.0,
+                (36.0 + 10.0 * (t * 0.9).sin().abs()).clamp(0.0, 100.0),
+                62.0,
+                42.0,
+            ),
+            "compile" => (
+                4.0,
+                0.0,
+                (82.0 + 12.0 * (t * 0.9).sin().abs()).clamp(0.0, 100.0),
+                78.0,
+                44.0,
+            ),
+            "office" => (
+                3.0,
+                1.0,
+                (15.0 + 7.0 * (t * 0.4).sin().abs()).clamp(0.0, 100.0),
+                16.0,
+                37.0,
+            ),
+            _ => (
+                match self.scenario.as_str() {
+                    "heavy" => (35.0 + 12.0 * (t * 0.7).sin().abs()).clamp(0.0, 100.0),
+                    "burst" => (util * 0.35).clamp(0.0, 100.0),
+                    "thermal" => 28.0,
+                    _ => 4.0,
+                },
+                if self.scenario == "heavy" { 22.0 } else { 0.0 },
+                (8.0 + util * 0.35 + 3.0 * (t * 1.7).sin().abs()).clamp(0.0, 100.0),
+                util,
+                36.0,
+            ),
+        };
         // CPU Package（封装总功耗）：空闲约 5W，重载约 25–40W，随档位缩放
-        let package = (5.4 + util * 0.28 * power_scale).clamp(3.0, 45.0);
+        let package = (5.4 + drive * 0.28 * power_scale).clamp(3.0, 45.0);
         let cores = package * 0.62;
         let graphics = package * 0.10;
         let dram = package * 0.06;
         let temp = if self.scenario == "thermal" {
             (88.0 + 1.5 * (t * 0.9).sin()).clamp(25.0, 100.0)
         } else {
-            (36.0 + util * 0.26 * power_scale + 1.2 * (t * 0.5).sin()).clamp(25.0, 100.0)
+            (temp_base + drive * 0.22 * power_scale + 1.2 * (t * 0.5).sin()).clamp(25.0, 100.0)
         };
-        let cpu_util = (8.0 + util * 0.35 + 3.0 * (t * 1.7).sin().abs()).clamp(0.0, 100.0);
 
         let processes = if util > 3.0 {
             vec![
@@ -109,6 +151,8 @@ impl Backend for MockBackend {
             dram_power_w: Some(round2(dram)),
             temp_c: Some(round2(temp)),
             cpu_util_pct: round2(cpu_util),
+            gpu_3d_pct: Some(round2(gpu_3d)),
+            video_codec_pct: Some(round2(video)),
             on_ac: true,
             battery_pct: Some(100.0),
             npu_processes: processes,

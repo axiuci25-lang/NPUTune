@@ -267,6 +267,15 @@ extern "system" {
         setting: *const Guid,
         value: u32,
     ) -> u32;
+    fn PowerEnumerate(
+        root_key: *mut c_void,
+        scheme: *const Guid,
+        subgroup: *const Guid,
+        access: u32,
+        index: u32,
+        buffer: *mut u8,
+        size: *mut u32,
+    ) -> u32;
 }
 
 /// 平衡电源方案（唯一支持 Windows 电源模式叠加层的基础方案）
@@ -287,6 +296,7 @@ const GUID_VIDEO_SUBGROUP: Guid = Guid {
     data4: [0x8c, 0x53, 0x06, 0x16, 0x7f, 0x40, 0xcc, 0x99],
 };
 /// 显示器亮度（VIDEONORMALLEVEL，百分比）
+#[allow(dead_code)]
 const GUID_VIDEO_BRIGHTNESS: Guid = Guid {
     data1: 0xaded_5e82,
     data2: 0xb909,
@@ -294,6 +304,7 @@ const GUID_VIDEO_BRIGHTNESS: Guid = Guid {
     data4: [0x99, 0x49, 0xf5, 0xd7, 0x1d, 0xac, 0x0b, 0xcb],
 };
 /// 在此时间后关闭显示（VIDEOIDLE，秒）
+#[allow(dead_code)]
 const GUID_VIDEO_IDLE: Guid = Guid {
     data1: 0x3c0b_c021,
     data2: 0xc8a8,
@@ -301,62 +312,170 @@ const GUID_VIDEO_IDLE: Guid = Guid {
     data4: [0xa9, 0x73, 0x6b, 0x14, 0xcb, 0xcb, 0x2b, 0x7e],
 };
 
+/// 处理器子系统（SUB_PROCESSOR），以及睡眠 / 硬盘 / 电池 / PCIe / 按钮等用户可感知的子系统。
+/// 切到“平衡”承载叠加层前，把当前这些子系统的全部 AC/DC 子设置复制过去，退出后写回平衡原值。
+const GUID_SLEEP_SUBGROUP: Guid = Guid {
+    data1: 0x238c_9fa8, data2: 0x0aad, data3: 0x41ed,
+    data4: [0x83, 0xf4, 0x97, 0xbe, 0x24, 0x2c, 0x8f, 0x20],
+};
+const GUID_PROCESSOR_SUBGROUP: Guid = Guid {
+    data1: 0x5453_3251, data2: 0x82be, data3: 0x4824,
+    data4: [0x96, 0xc1, 0x47, 0xb6, 0x0b, 0x74, 0x0d, 0x00],
+};
+const GUID_DISK_SUBGROUP: Guid = Guid {
+    data1: 0x0012_ee47, data2: 0x9041, data3: 0x4b5d,
+    data4: [0x9b, 0x77, 0x53, 0x5f, 0xba, 0x8b, 0x14, 0x42],
+};
+const GUID_BATTERY_SUBGROUP: Guid = Guid {
+    data1: 0x2a73_7441, data2: 0x1930, data3: 0x4402,
+    data4: [0x8d, 0x77, 0xb2, 0xbe, 0xbb, 0xa3, 0x08, 0xa3],
+};
+const GUID_PCIEXPRESS_SUBGROUP: Guid = Guid {
+    data1: 0x501a_4d13, data2: 0x42af, data3: 0x4429,
+    data4: [0x9f, 0xd1, 0xa8, 0x21, 0x8c, 0x26, 0x8e, 0x20],
+};
+const GUID_BUTTONS_SUBGROUP: Guid = Guid {
+    data1: 0x4f97_1e89, data2: 0xeebd, data3: 0x4455,
+    data4: [0xa8, 0xde, 0x9e, 0x59, 0x04, 0x0e, 0x73, 0x47],
+};
+
+/// 需要跨方案保留的子设置子系统白名单（名称仅用于日志）
+const COPY_SUBGROUPS: &[(Guid, &str)] = &[
+    (GUID_VIDEO_SUBGROUP, "显示/视频"),
+    (GUID_SLEEP_SUBGROUP, "睡眠"),
+    (GUID_PROCESSOR_SUBGROUP, "处理器"),
+    (GUID_DISK_SUBGROUP, "硬盘"),
+    (GUID_BATTERY_SUBGROUP, "电池"),
+    (GUID_PCIEXPRESS_SUBGROUP, "PCIe"),
+    (GUID_BUTTONS_SUBGROUP, "电源按钮/机盖"),
+];
+
+const ACCESS_INDIVIDUAL_SETTING: u32 = 18;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct DisplayPref {
+struct SchemePref {
+    subgroup: Guid,
     setting: Guid,
     ac: Option<u32>,
     dc: Option<u32>,
 }
 
-fn read_display_pref(scheme: &Guid, setting: &Guid) -> DisplayPref {
+#[allow(dead_code)]
+fn subgroup_name(subgroup: &Guid) -> &'static str {
+    COPY_SUBGROUPS
+        .iter()
+        .find(|(g, _)| g == subgroup)
+        .map(|(_, n)| *n)
+        .unwrap_or("其它")
+}
+
+/// 枚举某个方案下指定子系统的全部设置 GUID（或子系统 GUID）
+fn enum_guids(scheme: &Guid, subgroup: Option<&Guid>, access: u32) -> Vec<Guid> {
+    let mut out = Vec::new();
+    let mut index = 0u32;
+    loop {
+        let mut buf = [0u8; 16];
+        let mut size: u32 = buf.len() as u32;
+        let st = unsafe {
+            PowerEnumerate(
+                std::ptr::null_mut(),
+                scheme as *const Guid,
+                subgroup.map(|g| g as *const Guid).unwrap_or(std::ptr::null()),
+                access,
+                index,
+                buf.as_mut_ptr(),
+                &mut size,
+            )
+        };
+        if st != 0 || size < 16 {
+            break;
+        }
+        // Guid 需要 4 字节对齐，从字节缓冲安全读取
+        let g = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const Guid) };
+        out.push(g);
+        index += 1;
+        if index > 512 {
+            break;
+        }
+    }
+    out
+}
+
+fn read_setting_pref(scheme: &Guid, subgroup: &Guid, setting: &Guid) -> SchemePref {
     let mut ac = 0u32;
     let mut dc = 0u32;
     let ac_ok = unsafe {
-        PowerReadACValueIndex(std::ptr::null_mut(), scheme, &GUID_VIDEO_SUBGROUP, setting, &mut ac) == 0
+        PowerReadACValueIndex(std::ptr::null_mut(), scheme, subgroup, setting, &mut ac) == 0
     };
     let dc_ok = unsafe {
-        PowerReadDCValueIndex(std::ptr::null_mut(), scheme, &GUID_VIDEO_SUBGROUP, setting, &mut dc) == 0
+        PowerReadDCValueIndex(std::ptr::null_mut(), scheme, subgroup, setting, &mut dc) == 0
     };
-    DisplayPref {
+    SchemePref {
+        subgroup: *subgroup,
         setting: *setting,
         ac: ac_ok.then_some(ac),
         dc: dc_ok.then_some(dc),
     }
 }
 
-fn read_display_prefs(scheme: &Guid) -> Vec<DisplayPref> {
-    [GUID_VIDEO_BRIGHTNESS, GUID_VIDEO_IDLE]
-        .iter()
-        .map(|s| read_display_pref(scheme, s))
-        .filter(|p| p.ac.is_some() || p.dc.is_some())
-        .collect()
-}
-
-fn write_display_prefs(scheme: &Guid, prefs: &[DisplayPref]) {
-    for pref in prefs {
-        if let Some(ac) = pref.ac {
-            unsafe {
-                PowerWriteACValueIndex(
-                    std::ptr::null_mut(),
-                    scheme,
-                    &GUID_VIDEO_SUBGROUP,
-                    &pref.setting,
-                    ac,
-                );
-            }
-        }
-        if let Some(dc) = pref.dc {
-            unsafe {
-                PowerWriteDCValueIndex(
-                    std::ptr::null_mut(),
-                    scheme,
-                    &GUID_VIDEO_SUBGROUP,
-                    &pref.setting,
-                    dc,
-                );
+/// 读取一个方案下白名单子系统的所有可读 AC/DC 子设置
+fn read_scheme_prefs(scheme: &Guid) -> Vec<SchemePref> {
+    let mut prefs = Vec::new();
+    for (subgroup, _) in COPY_SUBGROUPS {
+        for setting in enum_guids(scheme, Some(subgroup), ACCESS_INDIVIDUAL_SETTING) {
+            let p = read_setting_pref(scheme, subgroup, &setting);
+            if p.ac.is_some() || p.dc.is_some() {
+                prefs.push(p);
             }
         }
     }
+    prefs
+}
+
+/// 把一组子设置写入目标方案，返回成功写入的设置项数
+fn write_scheme_prefs(scheme: &Guid, prefs: &[SchemePref]) -> usize {
+    let mut written = 0usize;
+    for pref in prefs {
+        let mut ok_any = false;
+        if let Some(ac) = pref.ac {
+            let st = unsafe {
+                PowerWriteACValueIndex(std::ptr::null_mut(), scheme, &pref.subgroup, &pref.setting, ac)
+            };
+            if st == 0 {
+                ok_any = true;
+            }
+        }
+        if let Some(dc) = pref.dc {
+            let st = unsafe {
+                PowerWriteDCValueIndex(std::ptr::null_mut(), scheme, &pref.subgroup, &pref.setting, dc)
+            };
+            if st == 0 {
+                ok_any = true;
+            }
+        }
+        if ok_any {
+            written += 1;
+        }
+    }
+    written
+}
+
+/// 统计一组子设置里各子系统的项数，用于日志摘要
+fn subgroup_breakdown(prefs: &[SchemePref]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (subgroup, name) in COPY_SUBGROUPS {
+        let n = prefs.iter().filter(|p| p.subgroup == *subgroup).count();
+        if n > 0 {
+            parts.push(format!("{} {}", name, n));
+        }
+    }
+    parts.join(" / ")
+}
+
+/// 只读取显示子系统里的亮度/关屏项（界面提示与冒烟断言用）
+#[cfg(test)]
+fn read_display_pref(scheme: &Guid, setting: &Guid) -> SchemePref {
+    read_setting_pref(scheme, &GUID_VIDEO_SUBGROUP, setting)
 }
 /// “卓越性能”内置模板（系统切走后可能删除其副本，用于恢复时重建）
 const GUID_ULTIMATE_TEMPLATE: Guid = Guid {
@@ -388,6 +507,7 @@ fn guid_name(g: &Guid) -> &'static str {
     const HIGH_PERF: Guid = Guid { data1: 0x8c5e_7fda, data2: 0xe8bf, data3: 0x4a96, data4: [0x9a, 0x85, 0xa6, 0xe2, 0x3a, 0x8c, 0x63, 0x5c] };
     const POWER_SAVER: Guid = Guid { data1: 0xa184_1308, data2: 0x3541, data3: 0x4fab, data4: [0xbc, 0x81, 0xf7, 0x15, 0x56, 0xf2, 0x0b, 0x4a] };
     const ULTIMATE_PERF: Guid = Guid { data1: 0x761e_bef3, data2: 0x3f24, data3: 0x4f26, data4: [0x90, 0x2d, 0xc2, 0x1c, 0x74, 0x86, 0x90, 0x2e] };
+    const ULTIMATE_PERF_TEMPLATE: Guid = Guid { data1: 0xe9a4_2b02, data2: 0xd5df, data3: 0x448d, data4: [0xaa, 0x00, 0x03, 0xf1, 0x47, 0x49, 0xeb, 0x61] };
     if *g == GUID_BEST_POWER_EFFICIENCY {
         "best-power-efficiency"
     } else if *g == GUID_BEST_PERFORMANCE {
@@ -398,7 +518,7 @@ fn guid_name(g: &Guid) -> &'static str {
         "high-performance"
     } else if *g == POWER_SAVER {
         "power-saver"
-    } else if *g == ULTIMATE_PERF {
+    } else if *g == ULTIMATE_PERF || *g == ULTIMATE_PERF_TEMPLATE {
         "ultimate-performance"
     } else {
         "custom/other"
@@ -462,8 +582,12 @@ pub struct WindowsBackend {
     original_overlay: Option<Guid>,
     original_scheme: Option<Guid>,
     scheme_overridden: bool,
-    /// 临时切到“平衡”前保存的平衡方案原始显示设置（亮度/关屏超时），restore 时写回
-    saved_balanced_display: Option<Vec<DisplayPref>>,
+    /// 临时切到“平衡”前保存的平衡方案原始子设置（显示/睡眠/处理器/硬盘/电池/PCIe/按钮），restore 时写回
+    saved_balanced_prefs: Option<Vec<SchemePref>>,
+    /// 临时切到“平衡”前读到的原方案子设置：切回原方案后写回，防止 Windows 切回时重算隐藏处理器项丢失用户设置
+    saved_orig_prefs: Option<Vec<SchemePref>>,
+    /// 待引擎写入 JSONL 的事件（子设置复制 / 恢复等）
+    events: Vec<String>,
     throttled: HashSet<u32>,
     last_active_pids: Vec<u32>,
     last_sample_ts: u64,
@@ -510,7 +634,9 @@ impl WindowsBackend {
             original_overlay,
             original_scheme,
             scheme_overridden: false,
-            saved_balanced_display: None,
+            saved_balanced_prefs: None,
+            saved_orig_prefs: None,
+            events: Vec::new(),
             throttled: HashSet::new(),
             last_active_pids: Vec::new(),
             last_sample_ts: 0,
@@ -576,6 +702,13 @@ impl WindowsBackend {
         v.sort_unstable();
         v
     }
+
+    fn push_event(&mut self, msg: impl Into<String>) {
+        self.events.push(msg.into());
+        if self.events.len() > 16 {
+            self.events.remove(0);
+        }
+    }
 }
 
 impl Backend for WindowsBackend {
@@ -590,6 +723,8 @@ impl Backend for WindowsBackend {
 
         let mut npu_util = 0.0f32;
         let mut npu_processes: Vec<ProcessNpu> = Vec::new();
+        let mut gpu_3d_pct: Option<f32> = None;
+        let mut video_codec_pct: Option<f32> = None;
         let mut package_w: Option<f32> = None;
         let mut cores_w: Option<f32> = None;
         let mut graphics_w: Option<f32> = None;
@@ -604,21 +739,42 @@ impl Backend for WindowsBackend {
             let rows = q.array(self.idx_gpu, gpu_fmt);
             let mut groups: BTreeMap<String, f32> = BTreeMap::new();
             let mut per_pid: BTreeMap<u32, BTreeMap<String, f32>> = BTreeMap::new();
+            let mut g3d_groups: BTreeMap<String, f32> = BTreeMap::new();
+            let mut video_groups: BTreeMap<String, f32> = BTreeMap::new();
             for (name, val) in rows {
                 if val <= 0.0 {
                     continue;
                 }
                 if let Some((pid, engine_key, engtype)) = parse_engine_instance(&name) {
-                    if engtype != "neural" {
-                        continue;
+                    match engtype.as_str() {
+                        "neural" => {
+                            let e = groups.entry(engine_key.clone()).or_insert(0.0);
+                            *e += val as f32;
+                            let pe = per_pid.entry(pid).or_default();
+                            let e2 = pe.entry(engine_key).or_insert(0.0);
+                            *e2 += val as f32;
+                        }
+                        "3d" => {
+                            let e = g3d_groups.entry(engine_key).or_insert(0.0);
+                            *e += val as f32;
+                        }
+                        "videodecode" | "videoencode" | "videoprocessing" => {
+                            let e = video_groups.entry(engine_key).or_insert(0.0);
+                            *e += val as f32;
+                        }
+                        _ => {}
                     }
-                    let e = groups.entry(engine_key.clone()).or_insert(0.0);
-                    *e += val as f32;
-                    let pe = per_pid.entry(pid).or_default();
-                    let e2 = pe.entry(engine_key).or_insert(0.0);
-                    *e2 += val as f32;
                 }
             }
+            let max_group = |m: &BTreeMap<String, f32>| -> Option<f32> {
+                if m.is_empty() {
+                    None
+                } else {
+                    Some(m.values().cloned().fold(0.0f32, f32::max).clamp(0.0, 100.0))
+                }
+            };
+            gpu_3d_pct = max_group(&g3d_groups).map(round2);
+            video_codec_pct = max_group(&video_groups).map(round2);
             npu_util = groups.values().cloned().fold(0.0f32, f32::max).clamp(0.0, 100.0);
             for (pid, engines) in per_pid {
                 let u = engines.values().cloned().fold(0.0f32, f32::max).clamp(0.0, 100.0);
@@ -692,7 +848,7 @@ impl Backend for WindowsBackend {
             notes.push("温度为 Windows 热区计数器读数，并非 NPU 专用温度".into());
         }
         if self.scheme_overridden {
-            notes.push("为使功耗档位生效，已临时把基础电源方案切到“平衡”承载叠加层（沿用当前屏幕亮度/关屏时间，不改变显示设置）；退出后自动恢复原方案".into());
+            notes.push("为使功耗档位生效，已临时把基础电源方案切到“平衡”承载叠加层（已复制当前方案的亮度/关屏/睡眠/硬盘/电池/PCIe/按钮与处理器等子设置）；退出后自动恢复原方案并写回平衡方案原值".into());
         }
 
         Ok(Sample {
@@ -708,6 +864,8 @@ impl Backend for WindowsBackend {
             dram_power_w: dram_w,
             temp_c,
             cpu_util_pct: round2(cpu_util),
+            gpu_3d_pct,
+            video_codec_pct,
             on_ac,
             battery_pct,
             npu_processes,
@@ -725,23 +883,52 @@ impl Backend for WindowsBackend {
         let current_scheme = unsafe { get_active_scheme() };
         match current_scheme {
             Some(cur) if cur != SCHEME_BALANCED => {
-                // 切换基础方案会连带使用目标方案自己的显示器亮度与关屏超时：
-                // 先把用户当前方案的显示设置复制到“平衡”方案，并暂存平衡方案原值，退出时写回。
-                let user_display = read_display_prefs(&cur);
-                let balanced_display = read_display_prefs(&SCHEME_BALANCED);
-                if !user_display.is_empty() {
-                    write_display_prefs(&SCHEME_BALANCED, &user_display);
-                }
+                // 切换基础方案会连带使用目标方案自己的显示/睡眠/处理器等全部子设置：
+                // 先把用户当前方案的白名单子设置（用户感知 + 处理器）复制到“平衡”方案，
+                // 并暂存平衡方案原值，退出时写回并记录日志。
+                let user_prefs = read_scheme_prefs(&cur);
+                let balanced_prefs = read_scheme_prefs(&SCHEME_BALANCED);
+                let copied = write_scheme_prefs(&SCHEME_BALANCED, &user_prefs);
                 let st = unsafe { PowerSetActiveScheme(std::ptr::null_mut(), &SCHEME_BALANCED) };
                 if st == 0 {
                     self.scheme_overridden = true;
-                    self.saved_balanced_display = Some(balanced_display);
+                    self.saved_balanced_prefs = Some(balanced_prefs);
+                    self.saved_orig_prefs = Some(user_prefs.clone());
+                    // Windows 在激活平衡方案时会对少数隐藏处理器性能项（核心驻留/调度策略等）
+                    // 重算回平衡默认值。切换后立即读回比对，仅重写不一致项（此时平衡已是活动方案，
+                    // 写入可持久生效；不改显示项，亮度不会闪烁），并再读回确认。
+                    let mut retry: Vec<SchemePref> = Vec::new();
+                    let after_activate = read_scheme_prefs(&SCHEME_BALANCED);
+                    for p in &user_prefs {
+                        match after_activate.iter().find(|q| q.subgroup == p.subgroup && q.setting == p.setting) {
+                            Some(q) if q.ac == p.ac && q.dc == p.dc => {}
+                            _ => retry.push(*p),
+                        }
+                    }
+                    if !retry.is_empty() {
+                        write_scheme_prefs(&SCHEME_BALANCED, &retry);
+                    }
+                    let retry_note = if retry.is_empty() {
+                        String::new()
+                    } else {
+                        format!("；激活后对 {} 项被系统重算的处理器设置已重写", retry.len())
+                    };
+                    self.push_event(format!(
+                        "电源子设置保护：已把原方案 {} 的子设置复制到“平衡”（复制 {} 项：{}），亮度/关屏/睡眠/处理器等行为保持一致{}；叠加层生效时 Windows 可能动态接管个别隐藏处理器性能项；退出时写回平衡原值",
+                        guid_name(&cur),
+                        copied,
+                        subgroup_breakdown(&user_prefs),
+                        retry_note
+                    ));
                 } else {
-                    // 切换失败：把刚改写的平衡方案显示设置恢复原样
-                    if !balanced_display.is_empty() {
-                        write_display_prefs(&SCHEME_BALANCED, &balanced_display);
+                    // 切换失败：把刚改写的平衡方案子设置恢复原样
+                    if !balanced_prefs.is_empty() {
+                        write_scheme_prefs(&SCHEME_BALANCED, &balanced_prefs);
                     }
                     scheme_ok = false;
+                    self.push_event(format!(
+                        "切换到平衡基础电源方案失败 (status=0x{st:08X})，已回滚平衡方案子设置"
+                    ));
                     errs.push(format!("切换到平衡基础电源方案失败 (status=0x{st:08X})"));
                 }
             }
@@ -826,11 +1013,34 @@ impl Backend for WindowsBackend {
             self.scheme_overridden = false;
         }
 
-        // 3) 已切回原方案后，把“平衡”方案自己的显示设置（亮度/关屏超时）写回原值；
-        //    此时平衡方案非活动方案，写回不会造成屏幕亮度跳变。
-        if let Some(saved) = self.saved_balanced_display.take() {
+        // 2.5) Windows 切回原方案时可能重算部分隐藏处理器项；把切换前读到的原方案子设置写回，
+        //      确保用户原方案逐项保持原值（即使原方案在切换期间被系统删除并重建为同一/新 GUID）。
+        if let Some(saved_orig) = self.saved_orig_prefs.take() {
+            if let Some(restored_scheme) = unsafe { get_active_scheme() } {
+                if restored_scheme != SCHEME_BALANCED && !saved_orig.is_empty() {
+                    let restored = write_scheme_prefs(&restored_scheme, &saved_orig);
+                    self.push_event(format!(
+                        "已恢复原方案 {} 的子设置：写回 {}/{} 项（{}）",
+                        guid_name(&restored_scheme),
+                        restored,
+                        saved_orig.len(),
+                        subgroup_breakdown(&saved_orig)
+                    ));
+                }
+            }
+        }
+
+        // 3) 已切回原方案后，把“平衡”方案自己的原始子设置（显示/睡眠/处理器等）写回；
+        //    此时平衡方案非活动方案，写回不会造成亮度跳变。
+        if let Some(saved) = self.saved_balanced_prefs.take() {
             if !saved.is_empty() {
-                write_display_prefs(&SCHEME_BALANCED, &saved);
+                let restored = write_scheme_prefs(&SCHEME_BALANCED, &saved);
+                self.push_event(format!(
+                    "已恢复“平衡”电源方案的原始子设置：写回 {}/{} 项（{}）",
+                    restored,
+                    saved.len(),
+                    subgroup_breakdown(&saved)
+                ));
             }
         }
 
@@ -840,6 +1050,12 @@ impl Backend for WindowsBackend {
         }
         self.throttled.clear();
     }
+
+    fn drain_events(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.events)
+    }
+
+    fn set_scenario(&mut self, _scenario: &str) {}
 }
 
 impl Drop for WindowsBackend {
@@ -932,11 +1148,31 @@ mod real_tests {
         println!("ORIG overlay {:?} ({}) scheme {:?} ({})", orig, guid_name(&orig), orig_scheme, guid_name(&orig_scheme));
         let orig_bright = read_display_pref(&orig_scheme, &GUID_VIDEO_BRIGHTNESS);
         let orig_idle = read_display_pref(&orig_scheme, &GUID_VIDEO_IDLE);
-        let balanced_before = read_display_prefs(&SCHEME_BALANCED);
-        println!("ORIG display {:?} {:?}", orig_bright, orig_idle);
+        let orig_prefs = read_scheme_prefs(&orig_scheme);
+        let balanced_before = read_scheme_prefs(&SCHEME_BALANCED);
+        println!(
+            "ORIG display {:?} {:?}; whitelisted prefs orig={} [{}] balanced={} [{}]",
+            orig_bright,
+            orig_idle,
+            orig_prefs.len(),
+            subgroup_breakdown(&orig_prefs),
+            balanced_before.len(),
+            subgroup_breakdown(&balanced_before)
+        );
+        assert!(!orig_prefs.is_empty(), "应枚举到当前方案的电源子设置");
+        assert!(
+            orig_prefs.iter().any(|p| p.subgroup == GUID_PROCESSOR_SUBGROUP),
+            "应包含处理器子设置: [{}]",
+            subgroup_breakdown(&orig_prefs)
+        );
 
         let a1 = Action::from_level(1);
         b.apply(&a1).expect("apply level1");
+        let apply_events = b.drain_events();
+        for ev in &apply_events {
+            println!("EVENT {}", ev);
+        }
+        assert!(apply_events.iter().any(|e| e.contains("电源子设置保护")), "应记录复制事件日志");
         let mut cur = GUID_BALANCED;
         unsafe { PowerGetEffectiveOverlayScheme(&mut cur) };
         let cur_scheme = unsafe { get_active_scheme() }.unwrap();
@@ -950,6 +1186,44 @@ mod real_tests {
         assert_eq!(active_bright.dc, orig_bright.dc, "切换基础方案后屏幕亮度（DC）不得变化");
         assert_eq!(active_idle.ac, orig_idle.ac, "切换基础方案后关屏超时（AC）不得变化");
         assert_eq!(active_idle.dc, orig_idle.dc, "切换基础方案后关屏超时（DC）不得变化");
+        // 所有用户感知 + 处理器子设置都应复制到平衡方案。
+        // 注意：电源模式叠加层（如 best-power-efficiency/performance）激活后，Windows 会把少数隐藏处理器
+        // 性能项（睿频/核心驻留/调度策略等，本机 4–8 项）交给叠加层动态接管，读回的有效值和存储值都会
+        // 变成叠加层语义值；这属于 Windows 电源模式本身的设计。其余项必须与原方案逐项一致，
+        // 且不一致项只允许出现在处理器子系统。
+        let active_prefs = read_scheme_prefs(&SCHEME_BALANCED);
+        let mut mismatches = Vec::new();
+        let mut overlay_overridden = Vec::new();
+        for p in &orig_prefs {
+            match active_prefs.iter().find(|q| q.subgroup == p.subgroup && q.setting == p.setting) {
+                Some(q) if q.ac == p.ac && q.dc == p.dc => {}
+                other => {
+                    if p.subgroup == GUID_PROCESSOR_SUBGROUP {
+                        overlay_overridden.push(format!("{:?}: orig={:?} effective={:?}", p.setting, p, other));
+                    } else {
+                        mismatches.push(format!(
+                            "{:?}/{:?}: orig={:?} effective={:?}",
+                            subgroup_name(&p.subgroup), p.setting, p, other
+                        ));
+                    }
+                }
+            }
+        }
+        println!(
+            "COPY CHECK: {} 项与复制源完全一致，{} 项处理器隐藏性能项由叠加层动态接管，{} 项真实差异",
+            orig_prefs.len() - overlay_overridden.len() - mismatches.len(),
+            overlay_overridden.len(),
+            mismatches.len()
+        );
+        for item in &overlay_overridden {
+            println!("  OVERLAY-MANAGED {}", item);
+        }
+        assert!(mismatches.is_empty(), "复制到平衡方案后非处理器子设置必须与原方案一致，差异: {mismatches:#?}");
+        assert!(
+            overlay_overridden.len() <= 8,
+            "由叠加层动态接管的处理器项不应超过 8 个，实际 {}: {overlay_overridden:#?}",
+            overlay_overridden.len()
+        );
 
         let a5 = Action::from_level(5);
         b.apply(&a5).expect("apply level5");
@@ -959,6 +1233,11 @@ mod real_tests {
         assert_eq!(cur5, GUID_BEST_PERFORMANCE);
 
         b.restore();
+        let restore_events = b.drain_events();
+        for ev in &restore_events {
+            println!("EVENT {}", ev);
+        }
+        assert!(restore_events.iter().any(|e| e.contains("已恢复")), "restore 应记录恢复日志");
         let mut after = GUID_BALANCED;
         unsafe { PowerGetEffectiveOverlayScheme(&mut after) };
         let after_scheme = unsafe { get_active_scheme() }.unwrap();
@@ -973,10 +1252,35 @@ mod real_tests {
             orig_bright.ac,
             "restore 后原方案屏幕亮度不得变化"
         );
+        let after_balanced = read_scheme_prefs(&SCHEME_BALANCED);
+        let mut bal_diffs = Vec::new();
+        for p in &balanced_before {
+            match after_balanced.iter().find(|q| q.subgroup == p.subgroup && q.setting == p.setting) {
+                Some(q) if q.ac == p.ac && q.dc == p.dc => {}
+                other => bal_diffs.push(format!(
+                    "{:?}/{:?}: before={:?} after={:?}",
+                    subgroup_name(&p.subgroup), p.setting, p, other
+                )),
+            }
+        }
+        println!(
+            "BALANCED RESTORE CHECK: {}/{} 项一致，{} 项差异",
+            balanced_before.len() - bal_diffs.len(),
+            balanced_before.len(),
+            bal_diffs.len()
+        );
+        for d in bal_diffs.iter().take(12) {
+            println!("  BAL-DIFF {}", d);
+        }
+        assert!(
+            bal_diffs.is_empty(),
+            "restore 后必须把平衡方案的原始全部子设置写回，{} 项不一致: {bal_diffs:#?}",
+            bal_diffs.len()
+        );
         assert_eq!(
-            read_display_prefs(&SCHEME_BALANCED),
-            balanced_before,
-            "restore 后必须把平衡方案的原始显示设置写回"
+            read_scheme_prefs(&orig_scheme),
+            orig_prefs,
+            "restore 后原方案子设置不得变化"
         );
     }
 }

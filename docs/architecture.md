@@ -13,10 +13,10 @@ NPUTune 是一个 Windows 托盘常驻的 **Intel NPU 功耗调节面板**：Rus
 │   jni_api.rs      nativeInit / nativeSnapshot / nativeCommand / nativeShutdown / nativeVersion
 │   engine.rs       周期采样线程、配置持久化、命令路由、告警冷却、退出恢复                     │
 │   plugin.rs       通用插件协议 Plugin trait + PluginManager；内置首个插件 npu.power        │
-│   controller.rs   10 维特征、规则启发式（模型不可用/预热期的回退）                           │
-│   model/mod.rs    ONNX Runtime 加载 LSTM 骨干 → 隐特征 h + 状态特征 → Rust 线性头 → 5 档   │
-│                   在线微调最后一层（SGD + 经验回放），权重保存 model_last_layer.json       │
-│   backend/        windows.rs：真实 Windows 指标与控制；mock.rs：可复现场景（idle/light/heavy/burst/thermal）
+│   controller.rs   14 维特征、6 类负载识别、均衡倾向规则启发式（模型回退）                    │
+│   model/mod.rs    ONNX Runtime 加载 GRU 骨干 → 隐状态 h + 14 维特征 → Rust 线性头 → 5 档   │
+│                   可解释性（概率/原因/贡献/历史）+ 手动强/自动弱 SGD，保存 model_last_layer.json │
+│   backend/        windows.rs：真实指标/控制/135 项电源子设置保护；mock.rs：可复现场景（idle/office/light/heavy/burst/thermal/video/game/compile）
 │   config.rs       默认值 + 范围校验；logging.rs：JSONL 采样日志（5MB 轮转 .1）             │
 │        │  Win32 API（PDH / PowrProf / kernel32 / advapi32）                              │
 │        ▼                                                                                │
@@ -30,7 +30,7 @@ NPUTune 是一个 Windows 托盘常驻的 **Intel NPU 功耗调节面板**：Rus
 | 路径 | 说明 |
 | --- | --- |
 | `rust/crates/nputune-core/` | Rust 核心动态库（cdylib），内嵌 ONNX 模型与初始权重 |
-| `rust/crates/nputune-core/assets/` | `nputune_lstm_h16.onnx`（7.5 KB，LSTM 骨干）、`last_layer_init.json`（离线预训练策略头） |
+| `rust/crates/nputune-core/assets/` | `nputune_gru_h16.onnx`（6475 B，GRU 骨干）、`last_layer_init.json`（离线预训练策略头，30→5） |
 | `app/` | Kotlin + Compose Multiplatform + Miuix 桌面前端（Gradle 9.9.4 / Kotlin 2.5.0 / Compose 1.13.0 / jvmToolchain 21） |
 | `python/` | 模型生成与离线预训练脚本（`make_model.py`、`train_offline.py`） |
 | `scripts/` | `build.ps1` 一键构建、`make_icon.ps1` 生成 ICO、`JniSmoke.java` JNI 冒烟测试 |
@@ -53,20 +53,22 @@ pub trait Plugin: Send {
 
 `npu.power` 清单（快照中的 `plugins[]`）：
 
-- **id** `npu.power`，**name** `NPU 功耗面板`，**version** `0.1.1`
-- **capabilities**：`telemetry:npu_util` `telemetry:package_power` `telemetry:temperature` `control:power_overlay` `control:process_ecoqos` `policy:heuristic` `policy:onnx_lstm_online`
+- **id** `npu.power`，**name** `NPU 功耗面板`，**version** `0.2.0`
+- **capabilities**：`telemetry:npu_util` `telemetry:package_power` `telemetry:temperature` `telemetry:gpu_video` `control:power_overlay` `control:power_subsets` `control:process_ecoqos` `policy:heuristic` `policy:onnx_gru_online` `policy:explainable` `policy:load_classifier`
 - **knobs**：Windows 电源模式叠加层（节能/平衡/性能）；NPU 活跃进程效率模式（EcoQoS）
 
 ## 智能策略模型
 
-- **输入（10 维，按 1 秒采样归一化）**：NPU 利用率、CPU 封装功耗（RAPL Package）、温度、距温度墙裕度、CPU 利用率、是否接电、电池电量、智能区间下限、智能区间上限、负载类型（按 NPU 利用率分 4 档）。
-- **骨干**：单层 LSTM，输入 10 → 隐层 16（`nputune_lstm_h16.onnx`，约 7.5 KB，由 `python/make_model.py` 生成，可附 `y_h` 状态输出支持跨 tick 记忆）。
-- **策略头**：Rust 内实现的 20 → 5 线性 + softmax（16 维隐特征 + 4 维状态特征：上一步档位 one-hot 的压缩/当前负载/模式等，详见 `model/mod.rs` 与 `train_offline.py` 对齐实现），初始权重来自 `last_layer_init.json`（离线合成数据拟合启发式规则）。
-- **在线微调**：每次调控后按「实际观测到的功耗/温度/负载」构造目标分布，用带经验回放的 SGD 只更新最后一层；学习率可配（默认 0.03）。用户切到手动档位时，该档位同时作为个性化反馈样本进入回放池。
+- **输入（14 维，按 1 秒采样归一化）**：NPU 利用率、CPU 封装功耗、温度、距温度墙裕度、CPU 利用率、是否接电、电池电量、区间下限、区间上限、负载类别（0–5 / 5）、GPU 3D 利用率、视频编解码利用率、NPU 活跃标志、GPU 活跃标志。
+- **负载识别（6 类）**：空闲 / 轻办公 / NPU 推理 / 视频编解码 / 游戏图形 / 编译渲染；阈值 NPU≥8%→NPU 推理，视频≥12%→视频编解码，GPU 3D≥18%→游戏图形，CPU≥60%→编译渲染，否则低负载→轻办公/空闲。
+- **骨干**：单层 GRU，输入 14 → 隐层 16（`nputune_gru_h16.onnx`，6475 B，由 `python/make_model.py` 生成；ONNX 输入 `features[1,1,14]` + `h_in[1,1,16]`，输出 `y_h`）。
+- **策略头**：Rust 内实现的 30 → 5 线性 + softmax（16 维隐特征 + 14 维当前特征），初始权重来自 `last_layer_init.json`（6 类场景合成数据离线训练，700 epochs，训练集准确率 84.9%）。
+- **可解释性**：每次推理输出 5 档概率、中文原因（含负载识别提示）、Top-6 特征贡献（最高概率档与其他档的权重差 × 特征值）与最近 24 条决策历史。
+- **在线微调**：手动纠正为强标签——立即以 1.5× 学习率、1.5 倍样本权重执行 SGD，写入 64 条经验回放池并开启 20 个周期的定向学习（期间自动反馈权重 0.25→0.45，并回放手动样本 0.6）；自动决策仅作弱反馈（权重 0.25）；只更新最后一层，权重持久化，可重置回离线初值。
 - **安全边界**：
   - 智能模式输出永远被夹在用户设定的 `[min_level, max_level]` 区间；
   - 温度 ≥ 温度墙（默认 80 °C）时强制降到 1 档并告警（硬保护）；
-  - 有负载（NPU 利用率 ≥ 30%）时不低于性能下限档位（默认 3 档）；
+  - 游戏图形与编译渲染至少 4 档（且不低于性能下限），视频编解码 3 档，轻办公 2 档，NPU 推理按负载分数与性能下限；非插电 -0.8、低电量 -0.5，再夹紧区间；
   - 模型缺失/加载失败/预热期内自动退回规则启发式（`source` 字段标明 `heuristic` / `heuristic-no-model` / `model` / `warmup`），并产生告警；
   - 连续异常或后端不可用时保持安全档并在面板告警。
 
@@ -82,15 +84,15 @@ pub trait Plugin: Send {
 
 同时在每个 tick 对「持有 NPU 句柄且当期有 GPU Engine 实例」的进程施加 EcoQoS（`SetProcessInformation(ProcessPowerThrottling)`，`ControlMask = StateMask = 1`），退出时恢复。
 
-> **实测坑与处理**：`PowerSetActiveOverlayScheme` 只在基础电源方案为「平衡」时真正生效；若用户原方案是「卓越性能」等，API 返回成功但 effective overlay 仍为零。NPUTune 会在需要承载叠加层时临时把基础方案切到平衡，并在退出/切回时恢复原方案（若原方案是内置卓越性能模板被切走后被系统删除，会用 `PowerDuplicateScheme` + 内置模板 GUID 重建并激活）。面板会明确提示这一临时切换。
+> **实测坑与处理**：`PowerSetActiveOverlayScheme` 只在基础电源方案为「平衡」时真正生效；若用户原方案是「卓越性能」等，API 返回成功但 effective overlay 仍为零。NPUTune 会在需要承载叠加层时临时把基础方案切到平衡，并在退出/切回时恢复原方案（若原方案是内置卓越性能模板被切走后被系统删除，会用 `PowerDuplicateScheme` + 内置模板 GUID 重建并激活）。切换前会通过 `PowerEnumerate` 读取当前方案白名单子设置（显示/视频 9、睡眠 10、处理器 95、硬盘 10、电池 4、PCIe 1、电源按钮/机盖 6，共 135 项）复制到平衡方案并保存平衡原值；退出恢复原方案后写回平衡原值；复制与恢复通过后端事件写入 JSONL（`event=backend`）。面板会明确提示这一临时切换。
 
 ## 数据与隐私
 
 - 数据目录：`%APPDATA%\NPUTune\`
   - `config.json`：用户设置（带范围校验与缺省合并）；
   - `logs\nputune.jsonl`：采样/决策日志（可在设置关闭），单文件 5 MB 轮转 `.1`；
-  - `model_last_layer.json`：在线微调后的策略头权重；
-  - `nputune_lstm_h16.onnx`：首次启动时由内嵌资源释放。
+  - `model_last_layer.json`：在线微调后的策略头权重（v2 持久化，旧 LSTM 20 维权重自动忽略）；
+  - `nputune_gru_h16.onnx`：首次启动时由内嵌资源释放。
 - 不联网、不上报、不扫描文件；仅读取系统性能计数器与电源状态，仅修改叠加层与进程 QoS。
 
 ## 配置项（`config.json` 默认值）
@@ -107,7 +109,7 @@ pub trait Plugin: Send {
 | `theme` | `system` | `system` / `light` / `dark` |
 | `sample_interval_ms` | `1000` | 采样周期（250..10000 ms） |
 | `backend` | `real` | `real` 真实指标 / `mock` 合成负载（无 NPU 机器可演示） |
-| `mock_scenario` | `light` | `idle` / `light` / `heavy` / `burst` / `thermal` |
+| `mock_scenario` | `light` | `idle` / `office` / `light` / `heavy` / `burst` / `thermal` / `video` / `game` / `compile` |
 | `log_samples` | `true` | 是否写 JSONL 采样日志 |
 | `model_learning_rate` | `0.03` | 在线微调学习率（0..0.5） |
 
@@ -119,7 +121,7 @@ pub trait Plugin: Send {
 
 ## 测试
 
-- `cargo test`（12 个单元测试）：控制器规则/特征/区间约束 5 个；模型 3 个（ONNX LSTM 前向、在线更新、输入维度校验）；引擎 3 个（mock 端到端、温度墙保护、无模型告警回退）；RAPL 域分类 1 个（防回归：`rapl_package0_dram` 不得被当成封装功耗）。
-- `cargo test -- --ignored real_backend_smoke`：真机（Core Ultra 7 256V / Intel AI Boost NPU）读取与叠加层切换/恢复验证。
+- `cargo test --release`（14 个单元测试 + 1 个 ignored 真机冒烟）：控制器规则/特征/负载分类/区间约束；模型（GRU 前向、在线微调、手动强反馈、重置/持久化、输入维度校验）；引擎（mock 端到端、温度墙保护、无模型告警回退、后端事件日志）；RAPL 域分类回归。
+- `cargo test --release real_backend_smoke -- --ignored --nocapture`：真机（Core Ultra 7 256V / Intel AI Boost NPU）读取、135 项电源子设置复制/恢复与事件日志验证。
 - `scripts/JniSmoke.java`：真实 DLL 的 JNI 初始化、快照、手动档位、非法参数拒绝、智能模式切换、退出恢复。
 - 安装包：MSI 静默安装到自定义目录 → 启动 → 确认模型推理与电源方案切换 → 正常退出恢复原方案 → 卸载清理干净。
