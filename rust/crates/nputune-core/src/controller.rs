@@ -36,13 +36,14 @@ pub fn temp_or_default(sample: &Sample) -> f32 {
 
 pub fn build_features(sample: &Sample, cfg: &Config) -> [f32; FEATURE_DIM] {
     let util = sample.npu_util_pct.clamp(0.0, 100.0);
-    let soc_w = sample.soc_power_w.unwrap_or(0.0).clamp(0.0, 45.0);
+    // CPU Package（封装总功耗）与 LibreHardwareMonitor 的 "CPU Package" 同源
+    let pkg_w = sample.package_power_w.unwrap_or(0.0).clamp(0.0, 45.0);
     let temp = temp_or_default(sample);
     let cpu = sample.cpu_util_pct.clamp(0.0, 100.0);
     let battery = sample.battery_pct.unwrap_or(100.0).clamp(0.0, 100.0);
     [
         util / 100.0,
-        soc_w / 30.0,
+        pkg_w / 30.0,
         ((temp - 30.0) / 60.0).clamp(0.0, 1.0),
         ((temp - cfg.temp_wall_c) / 20.0).clamp(-1.0, 1.0),
         cpu / 100.0,
@@ -108,7 +109,7 @@ mod tests {
     fn sample(util: f32, temp: f32, on_ac: bool) -> Sample {
         Sample {
             npu_util_pct: util,
-            soc_power_w: Some(8.0),
+            package_power_w: Some(14.0),
             temp_c: Some(temp),
             cpu_util_pct: util * 0.3,
             on_ac,

@@ -157,10 +157,10 @@ impl Plugin for NpuPowerPlugin {
             id: PLUGIN_ID.into(),
             name: "NPU 功耗面板".into(),
             version: crate::APP_VERSION.into(),
-            description: "实时展示 NPU 利用率、SoC 功耗与温度，并用 ONNX 小型 LSTM 策略模型智能选择功耗档位；档位通过 Windows 电源模式与 NPU 活跃进程效率模式落地。".into(),
+            description: "实时展示 NPU 利用率、CPU Package 封装功耗（RAPL PKG）与温度，并用 ONNX 小型 LSTM 策略模型智能选择功耗档位；档位通过 Windows 电源模式与 NPU 活跃进程效率模式落地。".into(),
             capabilities: vec![
                 "telemetry:npu_util".into(),
-                "telemetry:soc_power".into(),
+                "telemetry:package_power".into(),
                 "telemetry:temperature".into(),
                 "control:power_overlay".into(),
                 "control:process_ecoqos".into(),

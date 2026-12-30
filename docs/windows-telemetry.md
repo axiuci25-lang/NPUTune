@@ -7,11 +7,19 @@
 | 指标 | 数据源 | 实测结果 / 说明 |
 | --- | --- | --- |
 | NPU 利用率 | PDH `\GPU Engine(*)\Utilization Percentage` 过滤 `engtype_neural` | 可读；NPU 空闲时没有该实例，此时显示 0% 并在 notes 说明 |
-| SoC / CPU 封装功耗 | PDH `\Energy Meter(*)\Power`（RAPL，单位 mW） | 可读：SoC 约 0.1–0.2 W（空闲），CPU 约 4–15 W |
-| DRAM 功耗 | 同上计数器 DRAM 域 | 本机无该实例 → `null`，面板显示 N/A |
+| CPU 封装 / 核心 / 核显 / 内存功耗 | PDH `\Energy Meter(*)\Power`（RAPL，单位 mW） | 可读：实例名 `rapl_package0_pkg`（Package，空闲数瓦到十余瓦、活跃可达约 27 W）、`rapl_package0_pp0`（CPU 核心，约 0.8–22 W）、`rapl_package0_pp1`（核显/非核心，约 0.1–0.4 W）、`rapl_package0_dram`（内存，约 0.1–0.3 W） |
+| DRAM 功耗 | 同上计数器 `rapl_package0_dram` | 可读（约 0.1–0.3 W），单独列出，不再被误当封装功耗 |
 | 温度 | PDH `\Thermal Zone Information(*)\High Precision Temperature`（0.1 K，取最大热区） | 可读：约 27.9 °C；是系统热区读数，**不是 NPU 专用温度** |
 | CPU 利用率 | `GetSystemTimes` 两次差分 | 可读 |
 | 电池 / 是否接电 | `GetSystemPowerStatus` | 可读 |
+
+### 1.1 功耗读数坑与修复（与 BibaYanji 对照）
+
+- **BibaYanji 的做法**：它的 `SensorMonitorService` 用 LibreHardwareMonitor 的 CPU `Power "Package"` 传感器，底层是 Intel RAPL MSR（`MSR_PKG_ENERGY_STATUS` 等），在 Windows 上需要 PawnIO 内核驱动；对 CPU 封装功耗而言这是单一权威口径。
+- **本机的同源数据**：Windows 自带的 PDH `Energy Meter` 已直接暴露同一组 RAPL 域，无需内核驱动。
+- **旧版 bug 根因**：所有实例名都带 `package` 前缀（`rapl_package0_pkg`、`rapl_package0_pp0`、`rapl_package0_pp1`、`rapl_package0_dram`）。旧代码用 `name.contains("package") && soc_w.is_none()` 先匹配，结果第一个命中的是 `rapl_package0_dram`（约 0.1–0.2 W）被当成 SoC 封装功耗，`pkg` 反而被跳过，`dram` 恒为 null。
+- **修复**：`classify_rapl_domain()` 先按后缀/关键字判定 `pp0`（核心）、`pp1`（核显/非核心）、`dram`（内存），排除 `platform/psys` 与 `_total`，最后才把 `pkg/package` 归为 CPU Package；四个域分别累加后 `/1000` 转为 W。快照输出 `power.package_w / cores_w / graphics_w / dram_w`，并保留 `soc_w`（=package）与 `cpu_w`（=cores）兼容别名；`rapl_tests` 防回归。
+- **实测（Core Ultra 7 256V）**：空闲 Package 约 2.7–15.6 W（此前错误显示 0.1 W，实际那是 DRAM 域），核心约 0.8–12.3 W，核显 0.10–0.12 W，内存 0.12–0.15 W；Agent 活跃时 Package 可达约 27 W。
 
 ## 2. 不可读取的指标（无公开接口）
 
@@ -55,5 +63,5 @@
 ## 4. 版本与兼容性
 
 - 仅支持 Windows 10/11 x64。
-- 没有 NPU 的机器：真实后端仍能读取 CPU/SoC/温度（缺失项显示 N/A），也可切到 `mock` 后端演示智能调节与模型。
+- 没有 NPU 的机器：真实后端仍能读取 CPU/RAPL 功耗/温度（缺失项显示 N/A），也可切到 `mock` 后端演示智能调节与模型。
 - 应用自身的 JVM 运行时用 `jlink` 精简（`java.base,java.desktop,java.logging,java.xml,java.prefs,java.naming,jdk.unsupported,jdk.crypto.ec,jdk.zipfs`），随包分发 `onnxruntime.dll`（win-x64）。

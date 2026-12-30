@@ -1,6 +1,11 @@
 //! 真实 Windows 后端（方案 A）：
 //! - NPU 利用率 / 每进程占用：PDH `\GPU Engine(*)\Utilization Percentage` 中 engtype_neural
-//! - SoC/CPU/DRAM 功耗：PDH `\Energy Meter(*)\Power`（RAPL，单位 mW）
+//! - 功耗：PDH `\Energy Meter(*)\Power`（Windows 自带 Intel RAPL 计数器，单位 mW）
+//!   - `rapl_*_pkg`      → CPU Package（封装总功耗，主指标）
+//!   - `rapl_*_pp0`      → CPU Cores（核心域）
+//!   - `rapl_*_pp1`      → 核显/非核心域
+//!   - `rapl_*_dram`     → CPU Memory（内存域）
+//!   - `rapl_*_platform` → Platform（若机型提供）
 //! - 温度：PDH `\Thermal Zone Information(*)\High Precision Temperature`（0.1K）
 //! - CPU 利用率：GetSystemTimes
 //! - 电源状态：GetSystemPowerStatus
@@ -267,14 +272,26 @@ const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const PROCESS_POWER_THROTTLING_CLASS: i32 = 4;
 const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
 
+/// 只用于调试日志的可读标签（不参与任何控制逻辑）。
 #[allow(dead_code)]
 fn guid_name(g: &Guid) -> &'static str {
+    const HIGH_PERF: Guid = Guid { data1: 0x8c5e_7fda, data2: 0xe8bf, data3: 0x4a96, data4: [0x9a, 0x85, 0xa6, 0xe2, 0x3a, 0x8c, 0x63, 0x5c] };
+    const POWER_SAVER: Guid = Guid { data1: 0xa184_1308, data2: 0x3541, data3: 0x4fab, data4: [0xbc, 0x81, 0xf7, 0x15, 0x56, 0xf2, 0x0b, 0x4a] };
+    const ULTIMATE_PERF: Guid = Guid { data1: 0x761e_bef3, data2: 0x3f24, data3: 0x4f26, data4: [0x90, 0x2d, 0xc2, 0x1c, 0x74, 0x86, 0x90, 0x2e] };
     if *g == GUID_BEST_POWER_EFFICIENCY {
         "best-power-efficiency"
     } else if *g == GUID_BEST_PERFORMANCE {
         "best-performance"
-    } else {
+    } else if *g == SCHEME_BALANCED {
         "balanced"
+    } else if *g == HIGH_PERF {
+        "high-performance"
+    } else if *g == POWER_SAVER {
+        "power-saver"
+    } else if *g == ULTIMATE_PERF {
+        "ultimate-performance"
+    } else {
+        "custom/other"
     }
 }
 
@@ -460,8 +477,9 @@ impl Backend for WindowsBackend {
 
         let mut npu_util = 0.0f32;
         let mut npu_processes: Vec<ProcessNpu> = Vec::new();
-        let mut soc_w: Option<f32> = None;
-        let mut cpu_w: Option<f32> = None;
+        let mut package_w: Option<f32> = None;
+        let mut cores_w: Option<f32> = None;
+        let mut graphics_w: Option<f32> = None;
         let mut dram_w: Option<f32> = None;
         let mut temp_c: Option<f32> = None;
 
@@ -500,20 +518,27 @@ impl Backend for WindowsBackend {
             self.last_active_pids = npu_processes.iter().map(|p| p.pid).collect();
 
             // --- RAPL 功耗（Energy Meter 单位 mW）---
+            // 注意：所有实例名都以 `rapl_package0_` 为前缀（如 rapl_package0_pkg / _pp0 / _pp1 / _dram），
+            // 不能按是否包含 "package" 分类，必须看具体域后缀，否则会把 DRAM 误当作封装功耗。
+            let mut sums: [f64; 4] = [0.0; 4]; // package, cores(pp0), graphics(pp1), dram
+            let mut present = [false; 4];
             for (name, val) in q.array(self.idx_energy, PDH_FMT_DOUBLE) {
                 if !val.is_finite() || val <= 0.0 {
                     continue;
                 }
-                let w = (val / 1000.0) as f32;
-                let lower = name.to_ascii_lowercase();
-                if lower.contains("package") && soc_w.is_none() {
-                    soc_w = Some(round2(w));
-                } else if lower == "rapl_pp0" || lower.contains("pp0") {
-                    cpu_w = Some(round2(w));
-                } else if lower.contains("dram") {
-                    dram_w = Some(round2(w));
+                if let Some(domain) = classify_rapl_domain(&name) {
+                    sums[domain] += val;
+                    present[domain] = true;
                 }
             }
+            // 多路封装时求和；单路（绝大多数笔记本/桌面）即该域读数。转换为 W 并四舍五入到 0.01 W。
+            let take = |idx: usize, p: &[bool], s: &[f64]| -> Option<f32> {
+                if p[idx] { Some(round2((s[idx] / 1000.0) as f32)) } else { None }
+            };
+            package_w = take(0, &present, &sums);
+            cores_w = take(1, &present, &sums);
+            graphics_w = take(2, &present, &sums);
+            dram_w = take(3, &present, &sums);
 
             // --- 热区温度：High Precision Temperature 单位为 0.1K ---
             let trows = q.array(self.idx_thermal, PDH_FMT_DOUBLE);
@@ -564,8 +589,9 @@ impl Backend for WindowsBackend {
             npu_util_pct: round2(npu_util),
             npu_power_w: None,
             npu_freq_mhz: None,
-            soc_power_w: soc_w,
-            cpu_power_w: cpu_w,
+            package_power_w: package_w,
+            cores_power_w: cores_w,
+            graphics_power_w: graphics_w,
             dram_power_w: dram_w,
             temp_c,
             cpu_util_pct: round2(cpu_util),
@@ -689,8 +715,61 @@ impl Drop for WindowsBackend {
     }
 }
 
+/// 将 Windows Energy Meter 的 RAPL 实例名归类到具体功耗域。
+/// 返回：0=CPU Package（封装总功耗） 1=CPU Cores（PP0） 2=Graphics/非核心（PP1） 3=DRAM/Memory。
+///
+/// 实测实例名形如 `rapl_package0_pkg` / `rapl_package0_pp0` / `rapl_package0_pp1` / `rapl_package0_dram`，
+/// **每个实例都带 `package` 前缀**，因此必须先按后缀区分具体域，再判断 Package。
+fn classify_rapl_domain(name: &str) -> Option<usize> {
+    let l = name.trim().to_ascii_lowercase();
+    if l.is_empty() || l == "_total" || l.ends_with("_total") || l.starts_with("total") {
+        return None;
+    }
+    if l.contains("pp0") || l.ends_with("_cores") || l.ends_with("cores") {
+        return Some(1);
+    }
+    if l.contains("pp1") || l.contains("_gt") || l.ends_with("graphics") || l.ends_with("_uncore") {
+        return Some(2);
+    }
+    if l.contains("dram") || l.contains("_mem") || l.ends_with("memory") {
+        return Some(3);
+    }
+    if l.contains("platform") || l.contains("psys") {
+        return None; // 平台/PSYS 域不等于封装，忽略，避免混入 Package
+    }
+    if l.contains("pkg") || l.contains("package") || l.ends_with("_soc") || l.contains("_soc_") {
+        return Some(0);
+    }
+    None
+}
+
 fn round2(v: f32) -> f32 {
     (v * 100.0).round() / 100.0
+}
+
+#[cfg(test)]
+mod rapl_tests {
+    use super::classify_rapl_domain;
+
+    #[test]
+    fn rapl_instances_are_classified_by_domain_not_by_common_prefix() {
+        // 真实机器上的四个实例名
+        assert_eq!(classify_rapl_domain("rapl_package0_pkg"), Some(0));
+        assert_eq!(classify_rapl_domain("rapl_package0_pp0"), Some(1));
+        assert_eq!(classify_rapl_domain("rapl_package0_pp1"), Some(2));
+        assert_eq!(classify_rapl_domain("rapl_package0_dram"), Some(3));
+        // DRAM 绝不能被当作封装功耗（旧 bug：0.1 W 被显示成 SoC 封装功耗）
+        assert_ne!(classify_rapl_domain("rapl_package0_dram"), Some(0));
+        // 汇总项与平台域忽略
+        assert_eq!(classify_rapl_domain("_total"), None);
+        assert_eq!(classify_rapl_domain("rapl_package0_platform"), None);
+        // 大小写与空格容错
+        assert_eq!(classify_rapl_domain(" RAPL_Package1_PKG "), Some(0));
+        assert_eq!(classify_rapl_domain("RAPL_DRAM"), Some(3));
+        // 多封装序号不影响分类
+        assert_eq!(classify_rapl_domain("rapl_package1_pp0"), Some(1));
+        assert_eq!(classify_rapl_domain("rapl_package1_dram"), Some(3));
+    }
 }
 
 #[cfg(test)]
@@ -709,7 +788,11 @@ mod real_tests {
         println!("SAMPLE2 {}", serde_json::to_string(&s2).unwrap());
         println!("throttled before {:?}", b.throttled_pids());
         assert!(s2.npu_present, "应检测到 NPU 设备");
-        assert!(s2.soc_power_w.is_some(), "RAPL SoC 功耗应有读数");
+        let pkg = s2.package_power_w.expect("RAPL Package（CPU 封装）功耗应有读数");
+        let cores = s2.cores_power_w.expect("RAPL PP0（CPU 核心）功耗应有读数");
+        println!("POWER package={pkg:.2}W cores={cores:.2}W graphics={:?} dram={:?}", s2.graphics_power_w, s2.dram_power_w);
+        assert!(pkg > 1.0, "CPU 封装功耗应大于 1W（空载也应有数瓦），实际 {pkg}");
+        assert!(cores <= pkg + 1.0, "核心功耗不应明显超过封装总功耗: cores={cores} pkg={pkg}");
 
         let orig = b.original_overlay.expect("应能读取原始 overlay");
         let orig_scheme = b.original_scheme.expect("应能读取原始电源方案");

@@ -62,7 +62,7 @@ object CoreClient {
 data class HistoryPoint(
     val ts: Long,
     val npuUtil: Double,
-    val socW: Double,
+    val packageW: Double,
     val tempC: Double,
     val cpuPct: Double,
     val level: Int,

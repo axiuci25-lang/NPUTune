@@ -10,7 +10,7 @@
 ![Kotlin](https://img.shields.io/badge/UI-Compose%20Multiplatform%20%2B%20Miuix-7F52FF?logo=kotlin&logoColor=white)
 ![Version](https://img.shields.io/badge/version-0.1.0-brightgreen)
 
-实时监控 NPU 利用率 / SoC 功耗 / 温度，用 **ONNX 小型 LSTM 策略模型 + Rust 在线微调** 在用户设定的区间内自动选择 1–5 档功耗策略，经 Windows 电源模式叠加层与进程 EcoQoS 落地。**单进程、无 Electron、无本地端口、数据全部保存在本机。**
+实时监控 NPU 利用率 / CPU 封装功耗（RAPL Package）/ 温度，用 **ONNX 小型 LSTM 策略模型 + Rust 在线微调** 在用户设定的区间内自动选择 1–5 档功耗策略，经 Windows 电源模式叠加层与进程 EcoQoS 落地。**单进程、无 Electron、无本地端口、数据全部保存在本机。**
 
 </div>
 
@@ -21,29 +21,38 @@
 <div align="center">
 <table>
 <tr>
-<td width="50%"><img src="docs/screenshot.png" alt="实时总览与功耗档位控制" /></td>
-<td width="50%"><img src="docs/screenshot-settings.png" alt="设置与插件信息" /></td>
+<td width="50%"><img src="docs/screenshot.png" alt="实时总览" /></td>
+<td width="50%"><img src="docs/screenshot-power.png" alt="功耗与档位（RAPL Package 四域拆分）" /></td>
 </tr>
 <tr>
-<td align="center"><sub>实时总览 · 智能/手动档位 · 区间与温度墙</sub></td>
-<td align="center"><sub>托盘/主题/采样周期 · 后端切换 · 插件清单</sub></td>
+<td align="center"><sub>实时总览 · 统计条 · 智能调节 · 当前生效策略 · 历史曲线</sub></td>
+<td align="center"><sub>CPU 封装功耗与核心/核显/内存拆分 · 手动档位 · 区间/温度墙/性能下限</sub></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/screenshot-model.png" alt="算法小模型" /></td>
+<td width="50%"><img src="docs/screenshot-settings.png" alt="设置与插件" /></td>
+</tr>
+<tr>
+<td align="center"><sub>ONNX LSTM + 在线微调状态 · 5 档输出概率 · 重置在线模型</sub></td>
+<td align="center"><sub>托盘/主题/采样周期 · 数据后端 · 插件清单与告警</sub></td>
 </tr>
 </table>
 </div>
 
-> 截图为真机安装版（Windows 11，150% DPI）运行画面；本机未运行 NPU 负载时 NPU 利用率显示 0%，空闲且无 NPU 专用读数的项显示 N/A。
+> 截图为真机（Windows 11，150% DPI，真实后端）运行画面：界面采用 CTFkit 1.1x 的「暮色暖光」设计语言（深蓝底 + 暖米色文字 + 琥珀金强调，侧栏导航与细描边卡片）。本机未运行 NPU 负载时 NPU 利用率显示 0%，NPU 专属功耗/频率无公开读数显示 N/A。
 
 ## ✨ 核心特性
 
-- **📊 实时总览**：NPU 利用率、SoC 封装功耗、系统热区温度、CPU 利用率、电池/接电状态，每秒刷新（周期可调 250 ms–10 s）；窄窗口自动变为 2×2 网格。
+- **📊 实时总览**：NPU 利用率、CPU 封装功耗（RAPL Package，与 LibreHardwareMonitor 的 CPU Package 同源）、系统热区温度、CPU 利用率、电池/接电状态，默认每秒刷新（周期可调 250 ms–10 s）；统计条在窄窗口自动变为 2×2 网格。
+- **⚡ 正确的功耗口径**：直接把 PDH `Energy Meter` 暴露的 RAPL 域拆成 **CPU 封装 Package / CPU 核心 PP0 / 核显·非核心 PP1 / 内存 DRAM** 四项展示，不再把 DRAM 误当封装功耗；无需内核驱动即可读取。
 - **🎚 5 档功耗控制**：1 极省电 → 2 省电 → 3 均衡 → 4 性能 → 5 满血。
   - **智能模式**：ONNX LSTM 小模型根据负载、温度、供电状态与用户偏好自动选档，输出永远不越过你设定的区间。
-  - **手动模式**：点击任意档位立即切到手动并生效，同时把这次选择作为个性化反馈样本交给在线模型。
+  - **手动模式**：「功耗」页点击任意档位立即切到手动并生效，同时把这次选择作为个性化反馈样本交给在线模型。
 - **🧠 小模型 + 在线学习**：随包内置 7.5 KB 的 LSTM 骨干（10 维特征 → 16 维隐状态）+ Rust 实现的策略头；运行时只微调最后一层（SGD + 经验回放），权重持久化到本地。模型不可用/预热期自动回退规则启发式并告警。
 - **🛡 安全护栏**：温度墙硬保护（默认 80 °C，触顶强制 1 档并告警）、有负载时性能下限（默认 3 档）、智能区间夹紧、异常自动回退。
 - **🖥 系统托盘常驻**：关闭窗口默认最小化到托盘，可在设置改为直接退出；支持开机自启（`HKCU\...\Run`，无需管理员）；退出时**自动恢复**原始电源方案与叠加层。
-- **🎨 Miuix 界面**：Compose Multiplatform + `top.yukonga.miuix.kmp`（Miuix）组件；主题跟随系统 / 浅色 / 深色。
-- **🧩 通用插件框架**：统一清单（manifest）+ 生命周期（`tick` / `feedback` / `stop` / `command`）；首个插件 `npu.power`，界面底部直接展示插件清单与能力。
+- **🎨 Miuix 界面**：Compose Multiplatform + `top.yukonga.miuix.kmp`（Miuix 的 Switch / Slider / RangeSlider 等组件）+ 自研「暮色暖光」设计系统（参考 CTFkit 1.1x）：左侧栏导航（总览 / 功耗 / 模型 / 设置）、细描边卡片、呼吸状态点；主题跟随系统 / 浅色 / 深色。
+- **🧩 通用插件框架**：统一清单（manifest）+ 生命周期（`tick` / `feedback` / `stop` / `command`）；首个插件 `npu.power`，在「设置 → 插件」卡片中展示能力与可控旋钮。
 - **📝 本地 JSONL 日志**：可选记录每次采样与决策（5 MB 轮转），面板内可查看最近日志与告警。
 - **📦 精简分发**：`jlink` 裁剪 JVM 运行时（75 MB），jpackage + WiX 生成 MSI 安装包（约 102 MB），支持自定义安装目录、每用户安装、开始菜单与桌面快捷方式。
 
@@ -53,7 +62,7 @@
 2. 双击安装（按用户安装，无需管理员权限；安装向导中可**自选安装目录**），自动创建开始菜单与桌面快捷方式。
 3. 从开始菜单或桌面启动 **NPUTune**，窗口打开后即可看到实时数据；关闭窗口默认收进托盘，右键托盘图标可显示主面板或退出。
 
-**系统要求**：Windows 10 / 11 x64。Intel Core Ultra（带 NPU）可获得完整体验；没有 NPU 的机器仍可读取 CPU / SoC / 温度（缺失项显示 N/A），也可在「设置 → 数据后端」切到 **模拟** 用合成负载演示智能调节。
+**系统要求**：Windows 10 / 11 x64。Intel Core Ultra（带 NPU）可获得完整体验；没有 NPU 的机器仍可读取 CPU / RAPL 功耗 / 温度（缺失项显示 N/A），也可在「设置 → 数据后端」切到 **模拟** 用合成负载演示智能调节。
 
 > 卸载：Windows 设置 → 应用 → NPUTune → 卸载。卸载不会删除 `%APPDATA%\NPUTune\` 下的个人配置与日志，可手动清理。
 
@@ -61,13 +70,14 @@
 
 | 想做什么 | 在哪里操作 |
 | --- | --- |
-| 开关智能调整 | 「实时总览」或「功耗档位控制」右上角开关 |
-| 手动选档 | 「功耗档位控制」5 个按钮（1 极省电 … 5 满血）；点击即切手动并立即生效 |
-| 限定智能可调范围 | 「智能模式可调区间」双滑块（1–5 档） |
-| 调温度墙 / 性能下限 | 对应滑块：温度墙 55–100 °C，性能下限 1–5 档 |
-| 查看模型与告警 | 「模型状态」「告警」区域；可重置在线模型、清除告警 |
-| 托盘常驻 / 自启 / 主题 / 采样周期 / 后端 | 「设置」区域 |
-| 查看最新采样日志 | 「日志」区域（来自 `logs\nputune.jsonl`） |
+| 查看实时指标与当前策略 | 左侧栏「总览」：4 栏统计条、智能调节、当前生效策略、历史曲线 |
+| 查看功耗拆分 | 左侧栏「功耗」：CPU 封装 Package / 核心 PP0 / 核显 PP1 / 内存 DRAM 四条进度条与大号读数 |
+| 手动选档 | 「功耗」页 5 个档位按钮（1 极省电 … 5 满血）；点击即切手动并立即生效 |
+| 限定智能可调范围 | 「功耗」页「智能模式可调区间」双滑块（1–5 档） |
+| 调温度墙 / 性能下限 | 「功耗」页对应滑块：温度墙 55–100 °C，性能下限 1–5 档 |
+| 查看模型状态 / 重置在线模型 | 左侧栏「模型」：ONNX 状态、样本/梯度/回放/Loss、5 档输出概率 |
+| 托盘常驻 / 自启 / 主题 / 采样周期 / 后端 / 告警 | 左侧栏「设置」 |
+| 开关智能调整 | 「总览 → 智能调节」右上角开关；手动选档后可在「功耗 → 手动档位」右上角点「切回智能模式」 |
 
 **档位如何落地？**
 
@@ -85,7 +95,7 @@
 
 ```mermaid
 flowchart LR
-    A[NPU 利用率<br/>SoC 功耗 / 温度<br/>CPU / 供电 / 电池<br/>区间 / 负载类型] -->|10 维特征| B[ONNX LSTM 骨干<br/>hidden=16 · 7.5 KB]
+    A[NPU 利用率<br/>CPU 封装功耗 / 温度<br/>CPU / 供电 / 电池<br/>区间 / 负载类型] -->|10 维特征| B[ONNX LSTM 骨干<br/>hidden=16 · 7.5 KB]
     B -->|16 维隐特征| C[Rust 策略头<br/>20 → 5 线性 + softmax]
     D[4 维状态特征] --> C
     C --> E[1–5 档决策]
@@ -127,11 +137,11 @@ NPUTune/
 | 能力 | 状态 | 来源 |
 | --- | --- | --- |
 | NPU 利用率 | ✅ 可读 | PDH `GPU Engine` 的 `engtype_neural` 实例（空闲时无实例 → 0%） |
-| SoC / CPU 功耗 | ✅ 可读 | PDH `Energy Meter`（RAPL，mW） |
+| CPU 封装 / 核心 / 核显 / 内存功耗 | ✅ 可读 | PDH `Energy Meter`（RAPL，mW）：`rapl_package0_pkg` / `_pp0` / `_pp1` / `_dram`，按域后缀分类而非前缀 |
 | 温度 | ✅ 可读（系统热区） | PDH `Thermal Zone Information`，并非 NPU 专用温度 |
 | CPU 利用率 / 电池 / 接电 | ✅ 可读 | `GetSystemTimes` / `GetSystemPowerStatus` |
 | NPU 专用功耗、频率 | ❌ 无公开接口 → 显示 N/A | 仅 Intel PMT 遥测，Windows 无公开协议 |
-| DRAM 功耗 | ⚠️ 取决于机型 | 本机无该计数器实例 → N/A |
+| DRAM 功耗 | ✅ 可读（本机约 0.1–0.3 W） | 同 `Energy Meter` 的 `rapl_package0_dram` |
 | 调 NPU 功耗上限（直接写） | ❌ 无公开接口 | IGCL 仅 GPU，IPF/DTT 无 NPU 参与者 |
 | 可控旋钮 | ✅ | ① 电源模式叠加层（节能/平衡/性能）② NPU 活跃进程 EcoQoS |
 
@@ -164,11 +174,12 @@ pwsh -File scripts\build.ps1
 
 | 项目 | 结果 |
 | --- | --- |
-| `cargo test --release`（控制器 5 / 模型 3 / 引擎 3） | **11 passed, 0 failed** |
-| `cargo test --release -- --ignored real_backend_smoke`（真机 Core Ultra 7 256V） | **通过**：读取真实功耗/温度/CPU/供电，叠加层切换 1→5→restore 正常 |
+| `cargo test --release`（控制器 5 / 模型 3 / 引擎 3 / RAPL 分类 1） | **12 passed, 0 failed**（1 ignored 真机冒烟） |
+| `cargo test --release real_backend_smoke -- --ignored --nocapture`（真机 Core Ultra 7 256V） | **通过**：空闲 `package=8.48W cores=5.52W graphics=0.10W dram=0.12W`（真实负载波动约 2.7–15.6 W，峰值约 27 W）；叠加层切换 1→5→restore 正常 |
 | `scripts/JniSmoke.java`（真实 DLL） | **通过**：版本、真实后端、模型加载、手动档位、非法参数拒绝、智能模式、退出恢复 |
 | jpackage app-image 启动 | **通过**：窗口标题、实时数据、`source=model`、日志落盘 |
-| MSI 安装 → 启动 → 退出 → 卸载（自定义目录） | **通过**：安装 166.9 MB，退出后恢复原电源方案，卸载清理干净 |
+| 新版界面（总览 / 功耗 / 模型 / 设置）真机截图与模拟后端验证 | **通过**：四页渲染、深/浅主题、手动/智能切换与模型概率图 |
+| MSI 安装 → 启动 → 退出 → 卸载（自定义目录） | **通过**：静默安装到自定义目录；启动后真实后端日志写入 `package_power_w / cores_power_w / graphics_power_w / dram_power_w` 且 `source=model`，运行中切到平衡方案承载叠加层，正常关闭后恢复原「卓越性能」方案；卸载后目录与卸载项清理干净 |
 
 重新运行真机冒烟：设置 `NPUTUNE_ORT_DLL` 指向 `onnxruntime.dll` 后执行 `cargo test --release -- --ignored real_backend_smoke --nocapture`。
 

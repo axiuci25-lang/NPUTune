@@ -281,7 +281,7 @@ impl PolicyModel {
     fn build_last_input(h: &[f32; HIDDEN], features: &[f32; 10]) -> [f32; LAST_IN_DIM] {
         let mut x = [0.0f32; LAST_IN_DIM];
         x[..HIDDEN].copy_from_slice(h);
-        // 拼接 4 维状态特征：NPU 利用率、SoC 功耗、温度、CPU 利用率
+        // 拼接 4 维状态特征：NPU 利用率、CPU Package 封装功耗、温度、CPU 利用率
         x[16] = features[0];
         x[17] = features[1];
         x[18] = features[2];

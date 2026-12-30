@@ -24,11 +24,14 @@ pub struct Sample {
     pub npu_power_w: Option<f32>,
     /// NPU 频率（MHz）：Windows 无公开接口，真实后端恒为 None
     pub npu_freq_mhz: Option<f32>,
-    /// SoC 封装功耗（RAPL Package，W）
-    pub soc_power_w: Option<f32>,
-    /// CPU 核心域功耗（RAPL PP0，W）
-    pub cpu_power_w: Option<f32>,
-    /// DRAM 功耗（RAPL DRAM，W）
+    /// CPU 封装总功耗（Intel RAPL PKG 域，W）：CPU 核心 + 核显/非核心 + 内存控制器等封装内总功耗。
+    /// 与 LibreHardwareMonitor 的 "CPU Package" 传感器同源（MSR_PKG_ENERGY_STATUS / PDH rapl_*_pkg）。
+    pub package_power_w: Option<f32>,
+    /// CPU 核心域功耗（Intel RAPL PP0 / LHM "CPU Cores"，W）
+    pub cores_power_w: Option<f32>,
+    /// 核显 / 非核心域功耗（Intel RAPL PP1，LHM 在 Windows 上归类到 GPU，W）
+    pub graphics_power_w: Option<f32>,
+    /// 内存域功耗（Intel RAPL DRAM，LHM "CPU Memory"，W）
     pub dram_power_w: Option<f32>,
     /// 系统热区温度（摄氏度，来自 Windows Thermal Zone 计数器，不是 NPU 专用温度）
     pub temp_c: Option<f32>,

@@ -230,8 +230,9 @@ impl Engine {
                 "level": level,
                 "source": source,
                 "npu_util_pct": sample.npu_util_pct,
-                "soc_power_w": sample.soc_power_w,
-                "cpu_power_w": sample.cpu_power_w,
+                "package_power_w": sample.package_power_w,
+                "cores_power_w": sample.cores_power_w,
+                "graphics_power_w": sample.graphics_power_w,
                 "dram_power_w": sample.dram_power_w,
                 "temp_c": sample.temp_c,
                 "cpu_util_pct": sample.cpu_util_pct,
@@ -296,9 +297,14 @@ impl Engine {
                 "processes": processes,
             },
             "power": {
-                "soc_w": sample.soc_power_w,
-                "cpu_w": sample.cpu_power_w,
+                // Intel RAPL / PDH Energy Meter：package=封装总功耗（与 LHM "CPU Package" 同源）
+                "package_w": sample.package_power_w,
+                "cores_w": sample.cores_power_w,
+                "graphics_w": sample.graphics_power_w,
                 "dram_w": sample.dram_power_w,
+                // 0.1.0 旧键保留为兼容别名：旧 soc_w 实际应是 package，旧 cpu_w 对应 cores
+                "soc_w": sample.package_power_w,
+                "cpu_w": sample.cores_power_w,
             },
             "thermal": {
                 "temp_c": sample.temp_c,
@@ -661,6 +667,14 @@ mod tests {
         assert_eq!(snap["backend"], "mock");
         assert!(snap["npu"]["util_pct"].as_f64().unwrap() > 0.0);
         assert!(snap["power"]["soc_w"].as_f64().unwrap() > 0.0);
+        // 新口径：package_w 为 CPU 封装总功耗（应最大），cores/graphics/dram 均齐备
+        let pkg = snap["power"]["package_w"].as_f64().unwrap();
+        let cores = snap["power"]["cores_w"].as_f64().unwrap();
+        let graphics = snap["power"]["graphics_w"].as_f64().unwrap();
+        let dram = snap["power"]["dram_w"].as_f64().unwrap();
+        assert!(pkg > cores && cores > dram && graphics > 0.0, "pkg={pkg} cores={cores} gfx={graphics} dram={dram}");
+        assert_eq!(snap["power"]["soc_w"], snap["power"]["package_w"], "旧 soc_w 键应为 package_w 的兼容别名");
+        assert_eq!(snap["power"]["cpu_w"], snap["power"]["cores_w"], "旧 cpu_w 键应为 cores_w 的兼容别名");
         assert_eq!(eng.tick_count, 15);
         // 智能模式档位必须在用户区间内
         let lvl = snap["level"]["current"].as_u64().unwrap();

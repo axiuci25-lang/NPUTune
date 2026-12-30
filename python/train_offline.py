@@ -30,10 +30,10 @@ def load_type(util):
     return 3
 
 
-def make_features(util, soc_w, temp, wall, cpu, on_ac, battery, min_lvl, max_lvl):
+def make_features(util, package_w, temp, wall, cpu, on_ac, battery, min_lvl, max_lvl):
     f = np.zeros(INPUT_DIM, dtype=np.float32)
     f[0] = clamp(util, 0, 100) / 100.0
-    f[1] = clamp(soc_w, 0, 45) / 30.0
+    f[1] = clamp(package_w, 0, 45) / 30.0
     f[2] = clamp((temp - 30.0) / 60.0, 0, 1)
     f[3] = clamp((temp - wall) / 20.0, -1, 1)
     f[4] = clamp(cpu, 0, 100) / 100.0
@@ -45,7 +45,7 @@ def make_features(util, soc_w, temp, wall, cpu, on_ac, battery, min_lvl, max_lvl
     return f
 
 
-def heuristic_level(util, soc_w, temp, wall, cpu, on_ac, battery, min_lvl, max_lvl, perf_floor, prev_util):
+def heuristic_level(util, package_w, temp, wall, cpu, on_ac, battery, min_lvl, max_lvl, perf_floor, prev_util):
     """与 Rust controller::heuristic_level 保持一致的规则。"""
     delta = util - prev_util
     if util < 5.0 and delta < 10.0:
@@ -85,7 +85,7 @@ def build_dataset(n=4000, seed=7):
         # 模拟具有时间相关性的负载序列
         base = rng.choice([0, 8, 30, 55, 80, 97], p=[0.2, 0.15, 0.15, 0.2, 0.18, 0.12])
         util = float(clamp(base + rng.randn() * 8, 0, 100))
-        soc_w = float(clamp(4 + util * 0.18 + rng.randn() * 1.5, 1, 40))
+        package_w = float(clamp(4 + util * 0.18 + rng.randn() * 1.5, 1, 40))
         wall = float(rng.choice([75, 80, 85, 90]))
         temp = float(clamp(38 + util * 0.28 + rng.randn() * 4, 25, 100))
         cpu = float(clamp(10 + util * 0.3 + rng.randn() * 10, 0, 100))
@@ -96,7 +96,7 @@ def build_dataset(n=4000, seed=7):
         perf_floor = int(rng.randint(2, 5))
         if rng.random() < 0.3:
             util = float(clamp(prev_util + rng.randn() * 5, 0, 100))  # 平滑过渡
-        f = make_features(util, soc_w, temp, wall, cpu, on_ac, battery, min_lvl, max_lvl)
+        f = make_features(util, package_w, temp, wall, cpu, on_ac, battery, min_lvl, max_lvl)
         out = sess.run(["y_h", "y_c"], {
             "features": f.reshape(1, 1, INPUT_DIM),
             "h_in": h,
@@ -104,7 +104,7 @@ def build_dataset(n=4000, seed=7):
         })
         h, c = out[0], out[1]
         x = np.concatenate([h.reshape(HIDDEN), extra4(f)])
-        y = heuristic_level(util, soc_w, temp, wall, cpu, on_ac, battery, min_lvl, max_lvl, perf_floor, prev_util)
+        y = heuristic_level(util, package_w, temp, wall, cpu, on_ac, battery, min_lvl, max_lvl, perf_floor, prev_util)
         # 平滑步进时重置隐状态，避免长序列漂移
         if i % 64 == 63:
             h = np.zeros_like(h)

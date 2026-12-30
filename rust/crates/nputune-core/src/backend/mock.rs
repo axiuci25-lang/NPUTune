@@ -63,11 +63,13 @@ impl Backend for MockBackend {
         let util = base_util.clamp(0.0, 100.0);
         let level = self.last_action.level as f32;
 
-        // 档位越高：同样的负载下 SoC 功耗越高、温度越高
+        // 档位越高：同样的负载下封装功耗越高、温度越高
         let power_scale = 0.62 + 0.13 * level; // level1=0.75 ... level5=1.27
-        let soc = (4.2 + util * 0.19 * power_scale).clamp(2.0, 45.0);
-        let cpu = soc * 0.55;
-        let dram = soc * 0.04;
+        // CPU Package（封装总功耗）：空闲约 5W，重载约 25–40W，随档位缩放
+        let package = (5.4 + util * 0.28 * power_scale).clamp(3.0, 45.0);
+        let cores = package * 0.62;
+        let graphics = package * 0.10;
+        let dram = package * 0.06;
         let temp = if self.scenario == "thermal" {
             (88.0 + 1.5 * (t * 0.9).sin()).clamp(25.0, 100.0)
         } else {
@@ -98,11 +100,12 @@ impl Backend for MockBackend {
             npu_present: true,
             npu_util_pct: util,
             // 模拟后端同样不伪造真实 NPU 功耗/频率读数：字段保持 None，
-            // 但用 soc_power_w 体现档位对功耗的影响（测试可验证方向正确）。
+            // 但用 package_power_w 体现档位对功耗的影响（测试可验证方向正确）。
             npu_power_w: None,
             npu_freq_mhz: None,
-            soc_power_w: Some(round2(soc)),
-            cpu_power_w: Some(round2(cpu)),
+            package_power_w: Some(round2(package)),
+            cores_power_w: Some(round2(cores)),
+            graphics_power_w: Some(round2(graphics)),
             dram_power_w: Some(round2(dram)),
             temp_c: Some(round2(temp)),
             cpu_util_pct: round2(cpu_util),

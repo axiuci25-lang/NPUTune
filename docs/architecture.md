@@ -6,7 +6,7 @@ NPUTune 是一个 Windows 托盘常驻的 **Intel NPU 功耗调节面板**：Rus
 ┌──────────────────────────── NPUTune.exe (jpackage 启动器) ────────────────────────────┐
 │  JVM：Compose Desktop + Miuix（app/src/main/kotlin/com/nputune）                        │
 │   Main.kt     托盘图标/菜单、窗口、主题(跟随系统)、复用 CoreClient                         │
-│   ui/App.kt   实时总览 · 功耗档位控制 · 模型状态 · 告警 · 设置 · 插件                 │
+│   ui/App.kt   左侧栏四页：总览 / 功耗 / 模型 / 设置（插件与告警），暮色暖光设计系统  │
 │        │  JNI 同进程调用（NativeBridge）                                                │
 │        ▼                                                                                │
 │  nputune_core.dll（Rust，rust/crates/nputune-core）                                      │
@@ -54,12 +54,12 @@ pub trait Plugin: Send {
 `npu.power` 清单（快照中的 `plugins[]`）：
 
 - **id** `npu.power`，**name** `NPU 功耗面板`，**version** `0.1.0`
-- **capabilities**：`telemetry:npu_util` `telemetry:soc_power` `telemetry:temperature` `control:power_overlay` `control:process_ecoqos` `policy:heuristic` `policy:onnx_lstm_online`
+- **capabilities**：`telemetry:npu_util` `telemetry:package_power` `telemetry:temperature` `control:power_overlay` `control:process_ecoqos` `policy:heuristic` `policy:onnx_lstm_online`
 - **knobs**：Windows 电源模式叠加层（节能/平衡/性能）；NPU 活跃进程效率模式（EcoQoS）
 
 ## 智能策略模型
 
-- **输入（10 维，按 1 秒采样归一化）**：NPU 利用率、SoC 封装功耗、温度、距温度墙裕度、CPU 利用率、是否接电、电池电量、智能区间下限、智能区间上限、负载类型（按 NPU 利用率分 4 档）。
+- **输入（10 维，按 1 秒采样归一化）**：NPU 利用率、CPU 封装功耗（RAPL Package）、温度、距温度墙裕度、CPU 利用率、是否接电、电池电量、智能区间下限、智能区间上限、负载类型（按 NPU 利用率分 4 档）。
 - **骨干**：单层 LSTM，输入 10 → 隐层 16（`nputune_lstm_h16.onnx`，约 7.5 KB，由 `python/make_model.py` 生成，可附 `y_h` 状态输出支持跨 tick 记忆）。
 - **策略头**：Rust 内实现的 20 → 5 线性 + softmax（16 维隐特征 + 4 维状态特征：上一步档位 one-hot 的压缩/当前负载/模式等，详见 `model/mod.rs` 与 `train_offline.py` 对齐实现），初始权重来自 `last_layer_init.json`（离线合成数据拟合启发式规则）。
 - **在线微调**：每次调控后按「实际观测到的功耗/温度/负载」构造目标分布，用带经验回放的 SGD 只更新最后一层；学习率可配（默认 0.03）。用户切到手动档位时，该档位同时作为个性化反馈样本进入回放池。
@@ -119,7 +119,7 @@ pub trait Plugin: Send {
 
 ## 测试
 
-- `cargo test`（11 个单元测试）：控制器规则/特征/区间约束 5 个；模型 3 个（ONNX LSTM 前向、在线更新、输入维度校验）；引擎 3 个（mock 端到端、温度墙保护、无模型告警回退）。
+- `cargo test`（12 个单元测试）：控制器规则/特征/区间约束 5 个；模型 3 个（ONNX LSTM 前向、在线更新、输入维度校验）；引擎 3 个（mock 端到端、温度墙保护、无模型告警回退）；RAPL 域分类 1 个（防回归：`rapl_package0_dram` 不得被当成封装功耗）。
 - `cargo test -- --ignored real_backend_smoke`：真机（Core Ultra 7 256V / Intel AI Boost NPU）读取与叠加层切换/恢复验证。
 - `scripts/JniSmoke.java`：真实 DLL 的 JNI 初始化、快照、手动档位、非法参数拒绝、智能模式切换、退出恢复。
 - 安装包：MSI 静默安装到自定义目录 → 启动 → 确认模型推理与电源方案切换 → 正常退出恢复原方案 → 卸载清理干净。
