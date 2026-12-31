@@ -5,7 +5,9 @@
 #   JDK21_HOME       JDK 21（含 jpackage/jlink）        默认 tools\jdk21\jdk-21.0.13.1+2
 #   RUST_BIN         Rust GNU 工具链 bin 目录            默认 ~/.rustup/toolchains/stable-x86_64-pc-windows-gnu/bin
 #   MINGW_BIN        MinGW-w64 bin（dlltool 等）         默认 tools\winlibs_mgw\mingw64\bin
-#   ORT_DLL          ONNX Runtime 1.x win-x64 动态库     默认 tools\ort_nuget\runtimes\win-x64\native\onnxruntime.dll
+#   ORT_RUNTIME_DIR  ONNX Runtime 1.24 + OpenVINO NPU 运行库目录（整套 DLL）
+#                    默认 build\ort_npu_runtime（精简 40 MB）；回退 tools\ort_nuget（仅 CPU）
+#   ORT_DLL          可单独覆盖 onnxruntime.dll 路径（测试与加载用）
 #   GRADLE_BAT       Gradle 9.x 可执行文件               默认 tools\gradle-9.9.4\bin\gradle.bat
 #   WIX_HOME         WiX 3.14 工具目录（打包 MSI 需要）  默认 tools\wix314
 param(
@@ -27,7 +29,8 @@ function Resolve-First([string]$envName, [string[]]$candidates) {
 $jdkHome = Resolve-First 'JDK21_HOME' @("$tools\jdk21\jdk-21.0.13.1+2", 'C:\Program Files\Java\jdk-21')
 $rustBin = Resolve-First 'RUST_BIN' @("$env:USERPROFILE\.rustup\toolchains\stable-x86_64-pc-windows-gnu\bin")
 $mingwBin = Resolve-First 'MINGW_BIN' @("$tools\winlibs_mgw\mingw64\bin")
-$ortDll = Resolve-First 'ORT_DLL' @("$tools\ort_nuget\runtimes\win-x64\native\onnxruntime.dll")
+$ortRuntimeDir = if ($env:ORT_RUNTIME_DIR) { $env:ORT_RUNTIME_DIR } elseif (Test-Path "$root\build\ort_npu_runtime\onnxruntime.dll") { "$root\build\ort_npu_runtime" } else { "$tools\ort_nuget\runtimes\win-x64\native" }
+$ortDll = Resolve-First 'ORT_DLL' @("$ortRuntimeDir\onnxruntime.dll", "$tools\ort_nuget\runtimes\win-x64\native\onnxruntime.dll")
 $gradleBat = Resolve-First 'GRADLE_BAT' @("$tools\gradle-9.9.4\bin\gradle.bat")
 $wixHome = if ($env:WIX_HOME) { $env:WIX_HOME } else { "$tools\wix314" }
 
@@ -62,10 +65,24 @@ if (Test-Path $inputDir) { Remove-Item $inputDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $inputDir | Out-Null
 Copy-Item "$root\app\build\libs\nputune-app.jar" "$inputDir\nputune-app.jar"
 Copy-Item "$root\rust\target\release\nputune_core.dll" "$inputDir\nputune_core.dll"
-Copy-Item $ortDll "$inputDir\onnxruntime.dll"
+# 整套运行库（onnxruntime + OpenVINO NPU 插件 + 依赖）一起进安装包；模型启动时优先 OpenVINO NPU，失败才回退 CPU
+$ortDirOfDll = Split-Path -Parent $ortDll
+$isNpuRuntime = Test-Path (Join-Path $ortDirOfDll 'onnxruntime_providers_openvino.dll')
+if ($isNpuRuntime) {
+    Get-ChildItem $ortDirOfDll -Filter '*.dll' | Copy-Item -Destination $inputDir -Force
+} else {
+    Copy-Item $ortDll "$inputDir\onnxruntime.dll"
+    Write-Host '警告：ORT_RUNTIME_DIR 不含 OpenVINO 插件，本次构建只能 CPU 推理' -ForegroundColor Yellow
+}
+$licSrc = "$root\docs\third-party\onnxruntime-openvino"
+if (Test-Path $licSrc) {
+    $licDst = "$inputDir\licenses"
+    New-Item -ItemType Directory -Force -Path $licDst | Out-Null
+    Copy-Item "$licSrc\LICENSE", "$licSrc\ThirdPartyNotices.txt" -Destination $licDst -Force
+}
 
 $common = @(
-    '--name', 'NPUTune', '--app-version', '0.2.0', '--vendor', 'axiuci',
+    '--name', 'NPUTune', '--app-version', '0.3.0', '--vendor', 'axiuci',
     '--description', 'NPUTune - Intel NPU power panel',
     '--input', $inputDir, '--main-jar', 'nputune-app.jar', '--main-class', 'com.nputune.MainKt',
     '--icon', "$root\app\src\main\resources\nputune.ico",

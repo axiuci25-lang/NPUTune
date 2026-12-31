@@ -1,6 +1,6 @@
 [package]
 name = "nputune-core"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "NPUTune 核心：插件框架、NPU/功耗采样后端、智能调控算法与 JNI 导出"
 license = "MITNC"
@@ -15,4 +15,4 @@ serde_json = "1"
 anyhow = "1"
 jni = "0.21"
 winreg = "0.55"
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "ndarray", "api-31"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "ndarray", "api-24", "openvino"] }

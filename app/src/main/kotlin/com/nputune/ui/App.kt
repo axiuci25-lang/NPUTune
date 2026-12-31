@@ -596,7 +596,7 @@ fun NpuTuneApp(exePath: String, dataDir: String) {
 @Composable
 private fun AppTopBar(snap: JsonObject?) {
     val p = LocalPalette.current
-    val version = snap?.str("version", "0.2.0") ?: "0.2.0"
+    val version = snap?.str("version", "0.3.0") ?: "0.3.0"
     Column(
         Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -799,7 +799,7 @@ private fun OverviewPage(s: JsonObject, history: List<HistoryPoint>, exePath: St
                 Row(Modifier.fillMaxWidth()) {
                     StatCell("NPU 利用率", fmt(util, 1), "%", if (npuPresent) "Intel AI Boost" else "未检测到 NPU", p.accent, Modifier.weight(1f))
                     Box(Modifier.width(1.dp).height(92.dp).background(p.cardBorder.copy(alpha = 0.7f)))
-                    StatCell("CPU 封装功耗", fmt(packageW, 1), "W", "RAPL Package · 整包", p.accent2, Modifier.weight(1f))
+                    StatCell("CPU 封装功耗", fmt(packageW, 2), "W", "RAPL Package · 整包", p.accent2, Modifier.weight(1f))
                 }
                 Box(Modifier.fillMaxWidth().height(1.dp).background(p.cardBorder.copy(alpha = 0.7f)))
                 Row(Modifier.fillMaxWidth()) {
@@ -812,7 +812,7 @@ private fun OverviewPage(s: JsonObject, history: List<HistoryPoint>, exePath: St
             Row(Modifier.fillMaxWidth().height(96.dp)) {
                 StatCell("NPU 利用率", fmt(util, 1), "%", if (npuPresent) "Intel AI Boost" else "未检测到 NPU", p.accent, Modifier.weight(1f))
                 VDivider()
-                StatCell("CPU 封装功耗", fmt(packageW, 1), "W", "RAPL Package · 整机 CPU 封装", p.accent2, Modifier.weight(1f))
+                StatCell("CPU 封装功耗", fmt(packageW, 2), "W", "RAPL Package · 整机 CPU 封装", p.accent2, Modifier.weight(1f))
                 VDivider()
                 StatCell("温度（热区）", fmt(temp, 1), "°C", "温度墙 ${fmt(wall, 0)} °C", p.warning, Modifier.weight(1f))
                 VDivider()
@@ -870,7 +870,7 @@ private fun OverviewPage(s: JsonObject, history: List<HistoryPoint>, exePath: St
                         Spacer(Modifier.width(8.dp))
                         Txt(
                             if (model.bool("ready")) {
-                                "ONNX GRU 就绪 · CPU 单线程" + (topIdx?.let { " · 最高概率 ${LEVEL_NAMES[it + 1] ?: ""} ${String.format(Locale.US, "%.0f%%", probs[it] * 100)}" } ?: "")
+                                "ONNX GRU 就绪 · ${model.str("device", "CPU · ONNX Runtime CPU EP · 1 线程")}" + (topIdx?.let { " · 最高概率 ${LEVEL_NAMES[it + 1] ?: ""} ${String.format(Locale.US, "%.0f%%", probs[it] * 100)}" } ?: "")
                             } else "模型未就绪（回退规则引擎）",
                             color = p.subText,
                             size = 12,
@@ -901,11 +901,19 @@ private fun OverviewPage(s: JsonObject, history: List<HistoryPoint>, exePath: St
                 PolicyRow("温度墙 / 性能下限", "${fmt(wall, 0)} °C / ${level?.int("perf_floor", 3) ?: 3} 档", p.subText)
                 Spacer(Modifier.height(10.dp))
                 PolicyRow("智能可调区间", "${level?.int("min", 1) ?: 1} ～ ${level?.int("max", 5) ?: 5} 档", p.subText)
+                Spacer(Modifier.height(10.dp))
+                val targetW = s.objOrNull("power_target")?.dbl("w", 0.0) ?: 0.0
+                val targetExceeded = s.objOrNull("power_target")?.bool("exceeded", false) ?: false
+                PolicyRow(
+                    "功耗目标（软件策略）",
+                    if (targetW > 0.0) "${fmt(targetW, 2)} W" + (if (targetExceeded) " · 当前超限已降档" else " · 目标内") else "未启用",
+                    if (targetW <= 0.0) p.subText else if (targetExceeded) p.danger else p.success,
+                )
                 Spacer(Modifier.height(14.dp))
                 Box(Modifier.fillMaxWidth().height(1.dp).background(p.cardBorder.copy(alpha = 0.7f)))
                 Spacer(Modifier.height(12.dp))
                 Txt(
-                    "功耗拆分：核心 ${fmt(coresW, 1)} W · 核显/非核心 ${fmt(graphicsW, 2)} W · 内存 ${fmt(dramW, 2)} W",
+                    "功耗拆分：核心 ${fmt(coresW, 2)} W · 核显/非核心 ${fmt(graphicsW, 2)} W · 内存 ${fmt(dramW, 2)} W",
                     color = p.subText,
                     size = 12,
                 )
@@ -931,7 +939,7 @@ private fun OverviewPage(s: JsonObject, history: List<HistoryPoint>, exePath: St
 
     // 底部小字：数据口径说明
     Txt(
-        "数据口径：CPU 封装功耗 = Windows PDH Energy Meter 的 RAPL Package 域（MSR_PKG_ENERGY_STATUS），与 LibreHardwareMonitor 的 CPU Package 同源；NPU 专属功耗 / 频率在 Windows 无公开读取接口。数据目录 $dataDir",
+        "数据口径：CPU 封装功耗 = Windows PDH Energy Meter 的 RAPL Package 域（MSR_PKG_ENERGY_STATUS，mW 原始分辨率，界面显示 2 位小数），与 LibreHardwareMonitor 的 CPU Package 同源；NPU 专属功耗 / 频率在 Windows 无公开读取接口，NPU 模型经 OpenVINO EP 运行。数据目录 $dataDir",
         color = p.placeholder,
         size = 11,
         lineHeight = 17.sp,
@@ -1060,7 +1068,7 @@ private fun PowerPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
                 }
                 Spacer(Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.Bottom) {
-                    Txt(fmt(packageW, 1), color = p.text, size = 46, weight = FontWeight.SemiBold)
+                    Txt(fmt(packageW, 2), color = p.text, size = 46, weight = FontWeight.SemiBold)
                     Spacer(Modifier.width(8.dp))
                     Txt("W", color = p.subText, size = 16, modifier = Modifier.padding(bottom = 8.dp))
                     Spacer(Modifier.width(14.dp))
@@ -1083,6 +1091,96 @@ private fun PowerPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
         PowerDomainRow("核显 / 非核心 PP1", "graphics（MSR_PP1_ENERGY_STATUS）", graphicsW, 45.0, p.warning, "P1")
         Spacer(Modifier.height(12.dp))
         PowerDomainRow("内存 DRAM", "dram（MSR_DRAM_ENERGY_STATUS）", dramW, 45.0, p.success, "DR")
+    }
+
+    // 精准功耗目标（数值 W）
+    TechCard(modifier = Modifier.fillMaxWidth()) {
+        val pt = s.objOrNull("power_target")
+        val targetW = pt?.dbl("w", 0.0) ?: 0.0
+        val exceeded = pt?.bool("exceeded", false) ?: false
+        val overW = pt?.dbl("over_w", 0.0) ?: 0.0
+        var customW by remember { mutableStateOf("") }
+        val parsedW = customW.toDoubleOrNull()
+        val validW = parsedW != null && parsedW >= 0.5 && parsedW <= 45.0
+        SectionHeader(
+            "精准功耗目标（W）",
+            "按 RAPL 封装功耗实测值比对：超出目标 0.15 W 容差即自动降档并告警，支持 0.1 W 精度（如 5.0 W）",
+            trailing = {
+                if (targetW > 0.0) Pill("目标 ${fmt(targetW, 1)} W", if (exceeded) p.danger else p.success)
+                else Pill("未启用", p.placeholder)
+            },
+        )
+        Spacer(Modifier.height(10.dp))
+        Txt(
+            when {
+                targetW <= 0.0 -> "当前未设置功耗目标 · 实测封装 ${fmt(packageW, 2)} W"
+                exceeded -> "当前 ${fmt(packageW, 2)} W 超过目标 ${fmt(targetW, 2)} W（超出 +${fmt(overW, 2)} W）· 已降档并触发告警"
+                else -> "当前 ${fmt(packageW, 2)} W ≤ 目标 ${fmt(targetW, 2)} W · 目标内"
+            },
+            color = if (exceeded) p.danger else p.text,
+            size = 13,
+            lineHeight = 19.sp,
+        )
+        Spacer(Modifier.height(12.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Txt("常用", color = p.subText, size = 12)
+            for (w in listOf(5.0, 8.0, 15.0, 25.0)) {
+                ChoiceChip("${fmt(w, 0)} W", selected = kotlin.math.abs(targetW - w) < 0.05) {
+                    onSend(buildJsonObject { put("cmd", "set_power_target"); put("power_target_w", w) })
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+            BasicTextField(
+                value = customW,
+                onValueChange = { raw -> customW = raw.filter { it.isDigit() || it == '.' }.take(5) },
+                singleLine = true,
+                textStyle = TextStyle(color = p.text, fontSize = 13.sp),
+                cursorBrush = SolidColor(p.accent),
+                modifier = Modifier.width(112.dp),
+                decorationBox = { inner ->
+                    Box(
+                        Modifier
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(p.surfaceHigh)
+                            .border(1.dp, if (validW || customW.isEmpty()) p.cardBorder else p.danger.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 12.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (customW.isEmpty()) Txt("输入瓦数", color = p.placeholder, size = 12)
+                        inner()
+                    }
+                },
+            )
+            Txt("W（0.5–45.0）", color = p.subText, size = 12)
+            UiButton(
+                text = "应用目标",
+                onClick = { parsedW?.let { onSend(buildJsonObject { put("cmd", "set_power_target"); put("power_target_w", it) }) } },
+                kind = UiButtonKind.Primary,
+                enabled = validW,
+                compact = true,
+            )
+            if (targetW > 0.0) {
+                UiButton(
+                    text = "关闭目标",
+                    onClick = { onSend(buildJsonObject { put("cmd", "set_power_target"); put("power_target_w", 0.0) }) },
+                    kind = UiButtonKind.Secondary,
+                    compact = true,
+                )
+            }
+            if (customW.isNotEmpty() && !validW) {
+                Txt("请输入 0.5–45 之间的瓦数", color = p.danger, size = 12)
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Txt(
+            "说明：Intel NPU 驱动只暴露只读功率域（canControl=0，set 返回 unsupported），Windows 没有公开的 NPU 硬功耗上限接口，因此 5 W 等数值是软件策略目标而非硬件寄存器限幅；它通过降档（Windows 电源模式叠加层 + EcoQoS）把整机/封装功耗往目标压，极端 NPU 满载时实际值仍可能高于目标，界面如实显示实测 W 而不伪造结果。",
+            color = p.subText,
+            size = 12,
+            lineHeight = 18.sp,
+        )
     }
 
     // 手动档位与区间
@@ -1169,7 +1267,7 @@ private fun PowerDomainRow(label: String, sub: String, value: Double?, fullScale
                 Txt(label, color = p.text, size = 14, weight = FontWeight.Medium)
                 Spacer(Modifier.width(8.dp))
                 Txt(sub, color = p.placeholder, size = 12, modifier = Modifier.weight(1f))
-                Txt("${fmt(value, if ((value ?: 0.0) < 1.0) 2 else 1)} W", color = p.text, size = 14, weight = FontWeight.SemiBold)
+                Txt("${fmt(value, 2)} W", color = p.text, size = 14, weight = FontWeight.SemiBold)
             }
             Spacer(Modifier.height(7.dp))
             ProgressBar(fraction = ((value ?: 0.0) / fullScale).toFloat(), height = 6.dp, color = color)
@@ -1319,7 +1417,8 @@ private fun ModelPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Pill(if (ready) "ONNX Runtime 就绪" else "未就绪", if (ready) p.success else p.danger)
                     Pill(model.str("version", "?"), p.accent)
-                    Pill("执行设备：${model.str("device", "CPU · 单线程")}", p.accent2)
+                    val modelDev = s.objOrNull("model")?.str("device", "CPU · ONNX Runtime CPU EP · 1 线程") ?: "CPU · ONNX Runtime CPU EP · 1 线程"
+        Pill("执行设备：$modelDev", if (modelDev.contains("NPU")) p.success else p.accent2)
                     if (warmup) Pill("预热中 · 规则兜底", p.warning)
                     if (model.int("manual_boost_ticks", 0) > 0) {
                         Pill("手动强反馈定向学习中 · 剩 ${model.int("manual_boost_ticks", 0)} 周期", p.accent2)

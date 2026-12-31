@@ -38,6 +38,9 @@ pub struct Config {
     pub log_samples: bool,
     /// 在线微调学习率
     pub model_learning_rate: f32,
+    /// 封装功耗目标（W）：0 = 关闭；>0 时作为智能/手动档位的软件上限目标（0.5–45.0 W，0.1 W 步进）。
+    /// Windows 没有公开接口写入 Intel NPU 硬功耗上限；该值是面板策略目标，超目标会降档并告警。
+    pub power_target_w: f32,
 }
 
 impl Default for Config {
@@ -58,6 +61,7 @@ impl Default for Config {
             mock_scenario: "light".into(),
             log_samples: true,
             model_learning_rate: 0.03,
+            power_target_w: 0.0,
         }
     }
 }
@@ -84,6 +88,16 @@ impl Config {
         }
         if self.model_learning_rate <= 0.0 || self.model_learning_rate > 0.5 {
             self.model_learning_rate = 0.03;
+        }
+        if self.power_target_w.is_finite() {
+            if self.power_target_w > 0.0 {
+                self.power_target_w = (self.power_target_w * 10.0).round() / 10.0;
+                self.power_target_w = self.power_target_w.clamp(0.5, 45.0);
+            } else {
+                self.power_target_w = 0.0;
+            }
+        } else {
+            self.power_target_w = 0.0;
         }
     }
 

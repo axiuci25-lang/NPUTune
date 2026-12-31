@@ -8,7 +8,7 @@
 use crate::controller::{LoadClass, FEATURE_DIM, FEATURE_LABELS};
 use anyhow::{anyhow, Context, Result};
 use ort::environment::Environment;
-use ort::ep::CPU;
+use ort::ep::{CPU, OpenVINO};
 use ort::session::Session;
 use ort::value::Tensor;
 use serde::{Deserialize, Serialize};
@@ -32,8 +32,35 @@ const MODEL_VERSION: &str = "gru-h16-v2";
 
 static ORT_ENV: OnceLock<Result<&'static Environment, String>> = OnceLock::new();
 
+#[cfg(windows)]
+fn add_runtime_dll_dir(dll: &Path) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetDllDirectoryW(path: *const u16) -> i32;
+    }
+    if let Some(dir) = dll.parent() {
+        let mut w: Vec<u16> = OsStr::new(dir).encode_wide().collect();
+        w.push(0);
+        unsafe {
+            SetDllDirectoryW(w.as_ptr());
+        }
+        // 也让子进程/后续 LoadLibrary 优先搜索运行库目录
+        let old = std::env::var("PATH").unwrap_or_default();
+        let dir_s = dir.to_string_lossy();
+        if !old.to_lowercase().contains(&dir_s.to_lowercase()) {
+            std::env::set_var("PATH", format!("{dir_s};{old}"));
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn add_runtime_dll_dir(_dll: &Path) {}
+
 fn ensure_ort(dll: &Path) -> Result<&'static Environment> {
     let r = ORT_ENV.get_or_init(|| {
+        add_runtime_dll_dir(dll);
         let env = ort::init_from(dll)
             .map_err(|e| format!("{e}"))?
             .build()
@@ -141,6 +168,7 @@ pub struct ModelOutput {
 
 pub struct PolicyModel {
     session: Session,
+    device: String,
     h: [f32; HIDDEN],
     w: [[f32; LAST_IN_DIM]; OUT_DIM],
     b: [f32; OUT_DIM],
@@ -166,6 +194,27 @@ pub struct PolicyModel {
 }
 
 impl PolicyModel {
+    fn build_session(env: &'static Environment, model_path: &Path, npu: bool) -> Result<Session> {
+        let builder = Session::builder(env)
+            .map_err(|e| anyhow!("ort builder: {e}"))?
+            .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
+            .map_err(|e| anyhow!("ort opt: {e}"))?;
+        let builder = if npu {
+            builder
+                .with_execution_providers([OpenVINO::default().with_device_type("NPU").build()])
+                .map_err(|e| anyhow!("ort openvino npu ep: {e}"))?
+        } else {
+            builder
+                .with_execution_providers([CPU::default().build()])
+                .map_err(|e| anyhow!("ort cpu ep: {e}"))?
+        };
+        builder
+            .with_intra_threads(1)
+            .map_err(|e| anyhow!("ort threads: {e}"))?
+            .commit_from_file(model_path)
+            .map_err(|e| anyhow!("加载 ONNX 模型失败: {e}"))
+    }
+
     pub fn new(data_dir: &Path, ort_dll: &Path) -> Result<Self> {
         let env = ensure_ort(ort_dll)?;
         fs::create_dir_all(data_dir).ok();
@@ -174,22 +223,21 @@ impl PolicyModel {
         let model_path = data_dir.join(MODEL_FILE_NAME);
         fs::write(&model_path, MODEL_BYTES).with_context(|| "写出内嵌 ONNX 模型失败")?;
 
-        // 明确只挂 CPU Execution Provider（单线程）：小模型仅 6.3KB，单步推理约百微秒，
-        // 绝不使用 GPU/DirectML/CUDA，也不与 NPU 抢资源；界面里的 GPU 占用来自 Compose/Skia 绘制。
-        let session = Session::builder(env)
-            .map_err(|e| anyhow!("ort builder: {e}"))?
-            .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
-            .map_err(|e| anyhow!("ort opt: {e}"))?
-            .with_execution_providers([CPU::default().build()])
-            .map_err(|e| anyhow!("ort cpu ep: {e}"))?
-            .with_intra_threads(1)
-            .map_err(|e| anyhow!("ort threads: {e}"))?
-            .commit_from_file(&model_path)
-            .map_err(|e| anyhow!("加载 ONNX 模型失败: {e}"))?;
-
+        // 优先把 GRU 小模型编译到 Intel NPU（ONNX Runtime OpenVINO Execution Provider，
+        // device_type=NPU）；如果运行库缺少 NPU 插件或驱动不可用，再回退到 CPU 单线程，
+        // 并把真实执行设备写进模型状态，界面不虚报。
         let (w, b, persisted) = Self::load_weights(data_dir)?;
+        let (session, device) = match Self::build_session(env, &model_path, true) {
+            Ok(s) => (s, "NPU · OpenVINO NPU 插件（AI Boost）".to_string()),
+            Err(_) => {
+                let s = Self::build_session(env, &model_path, false)
+                    .map_err(|e| anyhow!("加载 ONNX 模型失败（NPU 与 CPU 均不可用）: {e}"))?;
+                (s, "CPU · ONNX Runtime CPU EP · 1 线程（NPU 不可用回退）".to_string())
+            }
+        };
         Ok(Self {
             session,
+            device,
             h: [0.0; HIDDEN],
             w,
             b,
@@ -593,7 +641,7 @@ impl PolicyModel {
             ready: onnx_ready,
             version: MODEL_VERSION.into(),
             backbone: "ONNX GRU(16) + Rust 线性输出层在线微调".into(),
-            device: "CPU · ONNX Runtime CPU EP · 1 线程".into(),
+            device: self.device.clone(),
             warmup: self.updates < warmup_ticks,
             samples: self.samples,
             updates: self.updates,
@@ -688,6 +736,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nputune_test_model_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let mut m = PolicyModel::new(&dir, &dll).expect("模型加载失败");
+        println!("PolicyModel device = {}", m.device);
+        assert!(m.device.contains("NPU") || m.device.contains("CPU"), "设备描述异常");
         let f = [0.6, 0.4, 0.5, -0.2, 0.3, 1.0, 0.9, 0.0, 1.0, 0.4, 0.05, 0.0, 1.0, 0.0];
         let raw = [60.0, 14.0, 48.0, 32.0, 30.0, 1.0, 90.0, 1.0, 5.0, 2.0, 5.0, 0.0, 1.0, 0.0];
         let out1 = m.infer(&f, &raw).expect("推理失败");

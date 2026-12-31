@@ -16,11 +16,12 @@ public class JniSmoke {
 
         String init = NativeBridge.INSTANCE.nativeInit(dir.toAbsolutePath().toString(), System.getProperty("java.home") + "\\bin\\java.exe");
         System.out.println("version=" + NativeBridge.INSTANCE.nativeVersion());
-        System.out.println("init_ok=" + init.contains("\"ok\":true") + " len=" + init.length());
+        System.out.println("init_ok=" + (init.contains("\"version\":") && init.contains("\"model\":{")) + " len=" + init.length());
 
         String snapshot = NativeBridge.INSTANCE.nativeSnapshot();
         System.out.println("snapshot_backend_real=" + snapshot.contains("\"backend\":\"real\""));
         System.out.println("snapshot_has_model=" + snapshot.contains("\"model\":{"));
+        System.out.println("model_runs_on_npu=" + snapshot.contains("OpenVINO NPU"));
 
         // 手动 5 档：应切到手动模式并立刻套用性能叠加层
         String cmd = NativeBridge.INSTANCE.nativeCommand("{\"cmd\":\"set_manual_level\",\"level\":5}");
@@ -36,6 +37,16 @@ public class JniSmoke {
         // 切回智能模式
         String smart = NativeBridge.INSTANCE.nativeCommand("{\"cmd\":\"set_mode\",\"mode\":\"smart\"}");
         System.out.println("smart_ok=" + smart.contains("\"ok\":true") + " mode_smart=" + smart.contains("\"mode\":\"smart\""));
+
+        // 精准功耗目标：5.0 W 接受，0.1 W 拒绝，0 关闭
+        String target = NativeBridge.INSTANCE.nativeCommand("{\"cmd\":\"set_power_target\",\"power_target_w\":5.0}");
+        System.out.println("target_5w_ok=" + target.contains("\"ok\":true")
+                + " target_5=" + target.contains("\"w\":5.0")
+                + " hw_readonly=" + target.contains("\"hardware_writable\":false"));
+        String badTarget = NativeBridge.INSTANCE.nativeCommand("{\"cmd\":\"set_power_target\",\"power_target_w\":0.1}");
+        System.out.println("bad_target_rejected=" + badTarget.contains("\"ok\":false"));
+        String offTarget = NativeBridge.INSTANCE.nativeCommand("{\"cmd\":\"set_power_target\",\"power_target_w\":0.0}");
+        System.out.println("target_off_ok=" + offTarget.contains("\"ok\":true"));
 
         String stop = NativeBridge.INSTANCE.nativeShutdown();
         System.out.println("shutdown=" + stop);

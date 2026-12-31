@@ -8,9 +8,9 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D4?logo=windows)
 ![Rust](https://img.shields.io/badge/Rust-core-B7410E?logo=rust&logoColor=white)
 ![Kotlin](https://img.shields.io/badge/UI-Compose%20Multiplatform%20%2B%20Miuix-7F52FF?logo=kotlin&logoColor=white)
-![Version](https://img.shields.io/badge/version-0.2.0-brightgreen)
+![Version](https://img.shields.io/badge/version-0.3.0-brightgreen)
 
-实时监控 NPU 利用率 / CPU 封装功耗（RAPL Package）/ GPU 3D 与视频编解码引擎 / 温度，用 **ONNX 小型 GRU 策略模型 + 6 类专项负载识别 + Rust 在线微调** 在用户设定的区间内自动选择 1–5 档功耗策略，经 Windows 电源模式叠加层与进程 EcoQoS 落地。**单进程、无 Electron、无本地端口、数据全部保存在本机。**
+实时监控 NPU 利用率 / CPU 封装功耗（RAPL Package）/ GPU 3D 与视频编解码引擎 / 温度，用 **在 Intel NPU 上运行的 ONNX 小型 GRU 策略模型**（ONNX Runtime OpenVINO EP）+ 6 类专项负载识别 + Rust 在线微调，在用户设定的区间与**精准瓦数目标（如 5.0 W）**内自动选择 1–5 档功耗策略，经 Windows 电源模式叠加层与进程 EcoQoS 落地。**单进程、无 Electron、无本地端口、数据全部保存在本机。**
 
 </div>
 
@@ -26,14 +26,14 @@
 </tr>
 <tr>
 <td align="center"><sub>实时总览 · 统计条 · 智能调节 · 当前生效策略 · 历史曲线</sub></td>
-<td align="center"><sub>CPU 封装功耗与核心/核显/内存拆分 · 手动档位 · 区间/温度墙/性能下限</sub></td>
+<td align="center"><sub>CPU 封装功耗与核心/核显/内存拆分（2 位小数）· 精准功耗目标（W）· 手动档位 · 区间/温度墙/性能下限</sub></td>
 </tr>
 <tr>
 <td width="50%"><img src="docs/screenshot-model.png" alt="算法小模型" /></td>
 <td width="50%"><img src="docs/screenshot-settings.png" alt="设置与插件" /></td>
 </tr>
 <tr>
-<td align="center"><sub>ONNX GRU + 在线微调 · 负载识别 · 概率/原因/贡献/决策历史 · 重置</sub></td>
+<td align="center"><sub>ONNX GRU 运行在 Intel NPU（OpenVINO EP）· 在线微调 · 负载识别 · 概率/原因/贡献/决策历史 · 重置</sub></td>
 <td align="center"><sub>托盘/主题/采样间隔（时间设置）· 数据后端 · 插件清单与告警</sub></td>
 </tr>
 </table>
@@ -44,11 +44,12 @@
 ## ✨ 核心特性
 
 - **📊 实时总览**：NPU 利用率、CPU 封装功耗（RAPL Package，与 LibreHardwareMonitor 的 CPU Package 同源）、GPU 3D / 视频编解码引擎利用率、系统热区温度、CPU 利用率、电池/接电状态，默认每 3 秒采样并刷新（采样间隔可调 0.5–300 秒，支持预设与自定义秒数）；统计条在窄窗口自动变为 2×2 网格。
-- **⚡ 正确的功耗口径**：直接把 PDH `Energy Meter` 暴露的 RAPL 域拆成 **CPU 封装 Package / CPU 核心 PP0 / 核显·非核心 PP1 / 内存 DRAM** 四项展示，不再把 DRAM 误当封装功耗；无需内核驱动即可读取。
+- **⚡ 正确的功耗口径与精准读数**：直接把 PDH `Energy Meter` 暴露的 RAPL 域拆成 **CPU 封装 Package / CPU 核心 PP0 / 核显·非核心 PP1 / 内存 DRAM** 四项展示，不再把 DRAM 误当封装功耗；原始 mW 读数换算后界面统一显示 **2 位小数（0.01 W）**，无需内核驱动即可读取。
+- **🎯 精准功耗目标（W）**：在「功耗」页输入目标瓦数（支持 0.1 W 步进与 5 / 8 / 15 / 25 W 预设，范围 0.5–45.0 W，0 关闭）。实测 RAPL 封装功耗超过目标 0.15 W 容差即自动降档并告警，目标与超限状态写入日志与总览策略卡。**诚实说明：Intel NPU 驱动的 Level Zero 功率域只读（`canControl=0`，`zesPowerSetLimits` 返回 unsupported），Windows 也没有公开 NPU 硬功耗上限接口，因此 5 W 等目标是软件策略目标而非硬件寄存器限幅**；极端 NPU 满载时实际读数仍可能高于目标，面板如实显示实测 W，不伪造结果。
 - **🎚 5 档功耗控制**：1 极省电 → 2 省电 → 3 均衡 → 4 性能 → 5 满血。
   - **智能模式**：ONNX GRU 小模型根据 6 类负载识别（空闲 / 轻办公 / NPU 推理 / 视频编解码 / 游戏图形 / 编译渲染）、温度、供电状态与用户偏好自动选档（均衡倾向），输出永远不越过你设定的区间。
   - **手动模式**：「功耗」页点击任意档位立即切到手动并生效，同时把这次选择作为个性化反馈样本交给在线模型。
-- **🧠 小模型 + 在线学习**：随包内置 6.3 KB 的 GRU 骨干（14 维特征 → 16 维隐状态）+ Rust 实现的策略头；运行时只微调最后一层（SGD），**手动纠正是强标签立即学习**（1.5× 学习率 / 权重 1.5，写入经验回放并开启 20 个周期定向学习），**自动决策只作弱反馈**（权重 0.25，手动后升至 0.45）；权重持久化到本地，可一键重置回离线初值。模型明确固定为 **ONNX Runtime CPU EP 单线程**（约 6.3 KB、百微秒级推理，不占用 GPU/NPU）；界面显示的 GPU 占用只来自 Compose/Skia 绘制，且已移除常驻无限脉冲动画，空闲时不再持续重绘。模型不可用/预热期自动回退规则启发式并告警。
+- **🧠 小模型运行在 NPU + 在线学习**：随包内置 6.3 KB 的 GRU 骨干（14 维特征 → 16 维隐状态）+ Rust 实现的策略头；运行时只微调最后一层（SGD），**手动纠正是强标签立即学习**（1.5× 学习率 / 权重 1.5，写入经验回放并开启 20 个周期定向学习），**自动决策只作弱反馈**（权重 0.25，手动后升至 0.45）；权重持久化到本地，可一键重置回离线初值。模型优先经 **ONNX Runtime OpenVINO Execution Provider 编译到 Intel NPU（AI Boost，device_type=NPU）**，实测模型页显示「执行设备：NPU · OpenVINO NPU 插件（AI Boost）」；只有运行库缺少 NPU 插件或驱动不可用时才回退 CPU 单线程并如实标注。模型不可用/预热期自动回退规则启发式并告警。
 - **🔍 可解释性**：模型页展示 5 档概率、文字决策原因、Top-6 输入特征贡献（权重差 × 特征值）、当前负载类型与 4 路信号、最近 24 次决策历史、微调前后参数漂移 ‖ΔW‖ 与 Loss 起始→当前变化。
 - **🛡 安全护栏**：温度墙硬保护（默认 80 °C，触顶强制 1 档并告警）、有负载时性能下限（默认 3 档）、智能区间夹紧、异常自动回退。
 - **🖥 电源子设置保护**：为承载 Windows 电源模式叠加层临时切到“平衡”方案时，会把当前方案的白名单子设置（显示/视频 9 项、睡眠 10 项、处理器 95 项、硬盘 10 项、电池 4 项、PCIe 1 项、电源按钮/机盖 6 项）全部复制到平衡方案（本机实测 135 项），退出切回原方案后写回平衡方案全部原始值；复制与恢复均写入 JSONL 日志。启动、切换档位与退出都不会改变屏幕亮度、睡眠/关盘时间或处理器电源策略。
@@ -60,7 +61,7 @@
 
 ## 📥 安装与运行
 
-1. 到 [Releases](../../releases/latest) 下载 **`NPUTune-0.2.0.msi`**。
+1. 到 [Releases](../../releases/latest) 下载 **`NPUTune-0.3.0.msi`**。
 2. 双击安装（按用户安装，无需管理员权限；安装向导中可**自选安装目录**），自动创建开始菜单与桌面快捷方式。
 3. 从开始菜单或桌面启动 **NPUTune**，窗口打开后即可看到实时数据；关闭窗口默认收进托盘，右键托盘图标可显示主面板或退出。
 
@@ -74,6 +75,7 @@
 | --- | --- |
 | 查看实时指标与当前策略 | 左侧栏「总览」：4 栏统计条、智能调节、当前生效策略、历史曲线 |
 | 查看功耗拆分 | 左侧栏「功耗」：CPU 封装 Package / 核心 PP0 / 核显 PP1 / 内存 DRAM 四条进度条与大号读数 |
+| 设定精准功耗目标（如 5 W） | 「功耗」页「精准功耗目标（W）」：点 5 / 8 / 15 / 25 W 预设或输入自定义瓦数并「应用目标」；超目标 0.15 W 即降档并告警，可随时「关闭目标」 |
 | 手动选档 | 「功耗」页 5 个档位按钮（1 极省电 … 5 满血）；点击即切手动并立即生效 |
 | 限定智能可调范围 | 「功耗」页「智能模式可调区间」双滑块（1–5 档） |
 | 调温度墙 / 性能下限 | 「功耗」页对应滑块：温度墙 55–100 °C，性能下限 1–5 档 |
@@ -97,15 +99,17 @@
 
 ```mermaid
 flowchart LR
-    A[NPU / CPU / GPU 3D / 视频引擎<br/>封装功耗 / 温度 / 供电 / 电池<br/>区间 / 6 类负载识别] -->|14 维特征| B[ONNX GRU 骨干<br/>hidden=16 · 6.3 KB]
+    A[NPU / CPU / GPU 3D / 视频引擎<br/>封装功耗 / 温度 / 供电 / 电池<br/>区间 / 6 类负载识别] -->|14 维特征| B[ONNX GRU 骨干 · Intel NPU<br/>OpenVINO EP · hidden=16 · 6.3 KB]
     B -->|16 维隐特征| C[Rust 策略头<br/>16+14 → 5 线性 + softmax]
     D[14 维状态特征] --> C
     C --> E[1–5 档决策]
-    E --> F[区间夹紧 · 温度墙 · 性能下限]
+    E --> F[区间夹紧 · 功耗目标 · 温度墙 · 性能下限]
     F --> G[电源模式叠加层 + EcoQoS]
     H[手动档位 / 实际观测] -->|经验回放 · SGD| C
     I[模型异常/预热] --> J[规则启发式回退] --> F
 ```
+
+- **NPU 推理**：ONNX Runtime 1.24.1 + OpenVINO EP（随包附带 11 个精简 DLL，约 40 MB：`onnxruntime.dll` / `onnxruntime_providers_openvino.dll` / `openvino.dll` / `openvino_intel_npu_plugin.dll` / TBB 等），启动时优先 `OpenVINO(device_type="NPU")` 编译 GRU；通过 Win32 `SetDllDirectoryW` 指向安装目录以保证插件与 TBB 依赖可加载，失败才回退 CPU 单线程。
 
 - **离线预训练**（`python/make_model.py` + `train_offline.py`）：生成 GRU 骨干；用 6 类负载场景的合成状态样本 + 均衡倾向启发式训练最后一层（30 → 5），合成集准确率 84.9%，权重导出到 `assets/last_layer_init.json`。
 - **在线微调**（`rust/.../model/mod.rs`）：只更新最后一层；手动纠正强标签立即 SGD（lr×1.5、权重 1.5）并进入 64 条经验回放，自动决策弱反馈权重 0.25（手动后 20 周期 0.45）；学习率默认 0.03。
@@ -117,8 +121,8 @@ flowchart LR
 
 - **前端**：Kotlin + Compose Multiplatform 1.13 + Miuix 0.9.5（`miuix-ui-desktop` / `miuix-preference-desktop`），`SystemTray` 托盘，窗口自适应屏幕可用区域。
 - **桥接**：JNI 同进程调用 `nputune_core.dll`（`nativeInit` / `nativeSnapshot` / `nativeCommand` / `nativeShutdown` / `nativeVersion`），没有 HTTP/WebSocket 服务。
-- **核心**：Rust `nputune-core`（cdylib）—— 周期采样线程、配置持久化、通用插件框架、内置 `npu.power` 插件、Windows 真实后端 / 模拟后端、ONNX Runtime 推理。
-- **打包**：Gradle fatJar（~70 MB）→ jlink 精简运行时（~75 MB）→ jpackage + WiX 3.14 → MSI（~102 MB）。
+- **核心**：Rust `nputune-core`（cdylib）—— 周期采样线程、配置持久化、通用插件框架、内置 `npu.power` 插件、Windows 真实后端 / 模拟后端、ONNX Runtime OpenVINO NPU 推理与软件功耗目标、在线微调。
+- **打包**：Gradle fatJar（~70 MB）→ jlink 精简运行时（~75 MB）→ jpackage + WiX 3.14 → MSI（含 OpenVINO NPU 运行库约 120 MB）。
 
 ```
 NPUTune/
@@ -128,7 +132,7 @@ NPUTune/
 │   └── assets/          nputune_gru_h16.onnx · last_layer_init.json
 ├── python/              模型生成与离线预训练脚本
 ├── scripts/             build.ps1 · make_icon.ps1 · JniSmoke.java
-├── docs/                架构设计 · Windows 接口调研 · 截图
+├── docs/                架构设计 · Windows 接口调研 · 截图 · third-party/（ONNX Runtime OpenVINO 许可与第三方声明）
 ├── LICENSE              MITNC-1.0
 └── README.md
 ```
@@ -144,10 +148,11 @@ NPUTune/
 | 温度 | ✅ 可读（系统热区） | PDH `Thermal Zone Information`，并非 NPU 专用温度 |
 | CPU 利用率 / 电池 / 接电 | ✅ 可读 | `GetSystemTimes` / `GetSystemPowerStatus` |
 | GPU 3D / 视频编解码引擎利用率 | ✅ 可读 | 同 `GPU Engine` 的 `engtype_3D` 与 `engtype_VideoDecode/VideoEncode/VideoProcessing` 实例 |
-| NPU 专用功耗、频率 | ❌ 无公开接口 → 显示 N/A | 仅 Intel PMT 遥测，Windows 无公开协议 |
+| NPU 专用功耗、频率、温度 | ❌ 无公开接口 → 显示 N/A | 仅 Intel PMT 遥测，Windows 无公开协议；Level Zero Sysman 的能量计数器实测数值不可信（待机 0.04 W、重载仍 <0.2 W，与 RAPL 封装增量不符），不用于展示 |
 | DRAM 功耗 | ✅ 可读（本机约 0.1–0.3 W） | 同 `Energy Meter` 的 `rapl_package0_dram` |
-| 调 NPU 功耗上限（直接写） | ❌ 无公开接口 | IGCL 仅 GPU，IPF/DTT 无 NPU 参与者 |
-| 可控旋钮 | ✅ | ① 电源模式叠加层（节能/平衡/性能）② NPU 活跃进程 EcoQoS |
+| 直写 NPU 硬功耗上限（如 5 W） | ❌ 无公开接口 | 本机实测 Level Zero 功率域 `defaultLimit=17000 mW / canControl=0`，`zesPowerSetLimits(5000)` 返回 unsupported（0x78000003）；频率域可写但改变频率不改变实测功耗/吞吐 |
+| 软件功耗目标（0.5–45.0 W，0.1 W 步进） | ✅ 可用（软目标） | 实测 RAPL 封装功耗 > 目标 + 0.15 W 时降档并告警；通过电源模式叠加层 + EcoQoS 推动实际功耗向目标靠拢，不谎称硬限幅 |
+| 可控旋钮 | ✅ | ① 电源模式叠加层（节能/平衡/性能）② NPU 活跃进程 EcoQoS ③ 软件功耗目标 |
 
 ## 🔧 从源码构建
 
@@ -156,7 +161,7 @@ NPUTune/
 1. **Rust GNU 工具链**（`stable-x86_64-pc-windows-gnu`）+ **MinGW-w64**（提供 `dlltool.exe` 等）
 2. **JDK 21**（含 `jpackage` / `jlink`）
 3. **Gradle 9.9.4**（首次构建需联网拉取 Compose/Miuix 依赖）
-4. **ONNX Runtime 1.x win-x64** 动态库 `onnxruntime.dll`（NuGet 包 `Microsoft.ML.OnnxRuntime` 的 `runtimes/win-x64/native/onnxruntime.dll`）
+4. **ONNX Runtime 1.24.1 OpenVINO EP win-x64 运行库**（NuGet 包 `Intel.ML.OnnxRuntime.OpenVino` 的 `runtimes/win-x64/native`；需要 `onnxruntime.dll`、`onnxruntime_providers_openvino.dll`、`onnxruntime_providers_shared.dll`、`openvino.dll`、`openvino_intel_npu_plugin.dll`、`openvino_onnx_frontend.dll`、`openvino_ir_frontend.dll`、`tbb12.dll`、`tbbbind_2_5.dll`、`tbbmalloc.dll`、`tbbmalloc_proxy.dll`，本仓库默认精简放在 `build/ort_npu_runtime/`）
 5. **WiX 3.14**（`candle.exe` / `light.exe`，仅生成 MSI 时需要）
 
 **一键构建**：
@@ -165,26 +170,27 @@ NPUTune/
 pwsh -File scripts\build.ps1
 ```
 
-可用环境变量覆盖工具路径：`JDK21_HOME`、`RUST_BIN`、`MINGW_BIN`、`ORT_DLL`、`GRADLE_BAT`、`WIX_HOME`、`NPUTUNE_TOOLS`。脚本会依次执行：`cargo test --release` → `cargo build --release` → `gradle fatJar` → 汇总输入 → `jpackage app-image` → `jpackage msi`。
+可用环境变量覆盖工具路径：`JDK21_HOME`、`RUST_BIN`、`MINGW_BIN`、`ORT_RUNTIME_DIR`、`ORT_DLL`、`GRADLE_BAT`、`WIX_HOME`、`NPUTUNE_TOOLS`。脚本会依次执行：`cargo test --release` → `cargo build --release` → `gradle fatJar` → 汇总输入（复制整套 NPU 运行库 DLL）→ `jpackage app-image` → `jpackage msi`。
 
 **产物**：
 
 - `dist\app-image\NPUTune\NPUTune.exe`（免安装目录版）
-- `dist\NPUTune-0.2.0.msi`（安装包）
+- `dist\NPUTune-0.3.0.msi`（安装包）
 
-**开发期直接跑**：把 `app\build\libs\nputune-app.jar`、`nputune_core.dll`、`onnxruntime.dll` 放同一目录，设置 `NPUTUNE_ORT_DLL` 后 `java -jar nputune-app.jar`（或直接运行同目录的 `NPUTune.exe`）。
+**开发期直接跑**：把 `app\build\libs\nputune-app.jar`、`nputune_core.dll` 与整套 OpenVINO 运行库 DLL 放同一目录，设置 `NPUTUNE_ORT_DLL` 后 `java -jar nputune-app.jar`（或直接运行同目录的 `NPUTune.exe`）。
 
 ## ✅ 测试与验证
 
 | 项目 | 结果 |
 | --- | --- |
-| `cargo test --release`（控制器/模型/引擎/RAPL/配置迁移共 16 个测试，15 个默认运行 + 1 个真机冒烟） | **15 passed, 0 failed**（1 ignored 真机冒烟） |
-| `cargo test --release real_backend_smoke -- --ignored --nocapture`（真机 Core Ultra 7 256V） | **通过**：复制原方案 135 项子设置到平衡（127 项逐项一致，8 项隐藏处理器性能项由 Windows 叠加层动态接管），叠加层切换 1→5、亮度保持 30%/3600s；退出恢复原方案并写回 135/135 项，平衡方案写回 135/135 项、0 项差异 |
-| `scripts/JniSmoke.java`（真实 DLL） | **通过**：版本、真实后端、模型加载、手动档位、非法参数拒绝、智能模式、退出恢复 |
-| jpackage app-image 启动 | **通过**：窗口标题、实时数据、`source=model`、日志落盘 |
-| 新版界面（总览 / 功耗 / 模型 / 设置）真机截图与模拟后端验证 | **通过**：四页渲染、深/浅主题、手动/智能切换与模型概率图 |
-| 启动不改屏幕亮度（真机冒烟） | **通过**：原方案卓越性能亮度 30% / 关屏 3600s，切到平衡承载叠加层时活动方案保持 30% / 3600s（不跟随平衡方案默认 75%）；退出后恢复原方案，平衡方案原亮度 75% 与关屏 300s 写回 |
-| MSI 安装 → 启动 → 退出 → 卸载（自定义目录） | **通过**：静默安装到自定义目录；启动后真实后端日志写入 `package_power_w / cores_power_w / graphics_power_w / dram_power_w` 且 `source=model`，运行中切到平衡方案承载叠加层，正常关闭后恢复原「卓越性能」方案；卸载后目录与卸载项清理干净 |
+| `cargo test --release`（控制器/模型/引擎/RAPL/配置迁移共 17 个测试，16 个默认运行 + 1 个真机冒烟） | **16 passed, 0 failed（1 ignored 真机冒烟）**；新增 `numeric_power_target_lowers_level_and_respects_tolerance` 覆盖 5 W 目标的 0.15 W 容差、降档、配置 0.1 W 步进与 0.5–45.0 W 夹紧 |
+| 模型 NPU 推理测试（`--nocapture`） | **通过**：`PolicyModel device = NPU · OpenVINO NPU 插件（AI Boost）`，GRU 前向、在线微调、手动强反馈、持久化/重置全过 |
+| `scripts/JniSmoke.java`（真实 DLL + 精简 NPU 运行库） | **通过**：`version=0.3.0`、`model_runs_on_npu=true`、手动 5 档/非法拒绝/智能切换、`set_power_target 5.0` 接受且 `hardware_writable=false`、0.1 W 拒绝、0 关闭、退出恢复 |
+| 隔离开发版（总览 / 功耗 / 模型 / 设置）真机截图 | **通过**：总览与模型页显示 NPU/OpenVINO；功耗页 2 位小数；5 W 预设写入 `config.json`，日志 `source=model+power_target`、`power_target_exceeded=true`；深色 150% DPI 渲染正常 |
+| app-image（无环境变量、同目录 DLL） | **通过**：启动后从安装目录加载 OpenVINO NPU 插件，模型页显示 NPU，运行日志落盘 |
+| MSI 最终包（自定义目录静默安装 → 启动 → 退出 → 卸载） | **通过**：安装 12 个 DLL（核心 + 11 个 NPU 运行库）与 `licenses/` 随包声明；隔离配置设 `power_target_w=5.0` 后启动，日志 `source=model+power_target`、`target=5`、`exceeded=True`；模型页显示 NPU；窗口关闭后恢复原「卓越性能」方案并写回平衡 135/135 项；卸载后目录与卸载项清理干净 |
+| 默认位置最终安装 | **通过**：`%LOCALAPPDATA%\NPUTune\NPUTune.exe` 版本 0.3.0，12 个 DLL + `licenses/LICENSE` + `ThirdPartyNotices.txt` |
+| `real_backend_smoke` / v0.2.0 已通过的电源子设置保护 | 仍保留并通过构建（135 项复制/恢复逻辑本次未改动，最终安装版启动/退出日志确认平衡方案 135/135 写回） |
 
 重新运行真机冒烟：设置 `NPUTUNE_ORT_DLL` 指向 `onnxruntime.dll` 后执行 `cargo test --release -- --ignored real_backend_smoke --nocapture`。
 
@@ -206,7 +212,9 @@ pwsh -File scripts\build.ps1
 ## ⚠️ 已知限制
 
 - NPU 专用功耗、频率与专用温度在 Windows 无公开读取接口，界面中对这些项显示 N/A 或系统热区近似值。
+- **无法硬限制 NPU 到 5 W**：本机 Intel NPU 驱动只暴露只读功率域（`canControl=0`，`zesPowerSetLimits(5000)` 返回 unsupported），L0 频率域写入不改变实测功耗，Windows 电源模式叠加层与 OEM WMI 也没有精确瓦特档。NPUTune 的「精准功耗目标」是软目标：超目标自动降档并告警，但极端 NPU 满载时封装功耗仍可能高于目标。
 - 「调整功耗」通过系统电源模式叠加层 + 进程 EcoQoS 实现，并非直接写 NPU 硬件功耗上限；叠加层生效需要基础方案为「平衡」，因此调档期间会临时切换并在退出时恢复。
+- 模型优先跑在 NPU（OpenVINO EP）；仅当机器无 NPU、缺少 OpenVINO 插件或驱动异常时回退 CPU 单线程，并在模型页如实显示设备。
 - 首次启动若遇到 ONNX Runtime 或模型加载失败，会自动回退规则启发式并在告警中说明原因。
 - 仅支持 Windows x64。
 

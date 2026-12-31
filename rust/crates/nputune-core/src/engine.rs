@@ -131,6 +131,28 @@ fn apply_autostart(_enabled: bool, _exe_path: &str) -> Result<()> {
     Ok(())
 }
 
+/// 软件功耗目标：实测 CPU 封装功耗超过目标（留 0.15 W 读数容差）时压低档位。
+/// 注意这不是硬件 NPU 功率寄存器限幅——Windows 下 Intel NPU 驱动未开放写入接口；
+/// 它通过 Windows 电源模式叠加层、EcoQoS 与矩阵策略把系统往目标方向推。
+fn apply_power_target(base: u8, target_w: f32, power_w: Option<f32>) -> (u8, bool) {
+    if target_w <= 0.0 {
+        return (base, false);
+    }
+    let Some(p) = power_w else {
+        return (base, false);
+    };
+    if p <= target_w + 0.15 {
+        return (base, false);
+    }
+    let over = p - target_w;
+    let lowered = if over > 1.5 {
+        1
+    } else {
+        base.saturating_sub(1).max(1)
+    };
+    (lowered.min(base).clamp(1, 5), true)
+}
+
 impl Engine {
     pub fn new(data_dir: PathBuf, exe_path: String, cfg_override: Option<Config>) -> Self {
         let _ = std::fs::create_dir_all(&data_dir);
@@ -212,11 +234,28 @@ impl Engine {
             self.push_alert(&a.severity, &a.message, &a.source);
         }
 
-        let (level, source) = if smart {
+        let (mut level, mut source) = if smart {
             (decision.level.clamp(self.cfg.min_level, self.cfg.max_level), decision.source.clone())
         } else {
             (self.cfg.manual_level.clamp(1, 5), "manual".to_string())
         };
+        // 软件功耗目标（数值上限，如 5.0 W）：超过目标时降档；不改变用户保存的手动档位本身
+        let (target_level, target_exceeded) =
+            apply_power_target(level, self.cfg.power_target_w, sample.package_power_w);
+        if target_exceeded {
+            level = if smart { target_level.max(self.cfg.min_level) } else { target_level };
+            source = format!("{source}+power_target");
+            if let Some(p) = sample.package_power_w {
+                self.push_alert(
+                    "warn",
+                    &format!(
+                        "封装功耗 {:.2} W 超过目标 {:.2} W，已降至 {} 档；Windows 不支持写入 NPU 硬功耗上限，极端 NPU 负载仍可能高于目标",
+                        p, self.cfg.power_target_w, level
+                    ),
+                    "power_target",
+                );
+            }
+        }
         self.applied_level = level;
         let action = Action::from_level(level);
         if let Err(e) = self.backend.apply(&action) {
@@ -246,6 +285,8 @@ impl Engine {
                 "battery_pct": sample.battery_pct,
                 "overlay": action.overlay,
                 "ecoqos": action.ecoqos,
+                "power_target_w": self.cfg.power_target_w,
+                "power_target_exceeded": target_exceeded,
             }));
         }
 
@@ -349,6 +390,15 @@ impl Engine {
                 "model_suggested": model_suggested,
                 "source": source,
             },
+            "power_target": {
+                "w": self.cfg.power_target_w,
+                "enabled": self.cfg.power_target_w > 0.0,
+                "exceeded": self.cfg.power_target_w > 0.0
+                    && sample.package_power_w.map(|p| p > self.cfg.power_target_w + 0.15).unwrap_or(false),
+                "over_w": sample.package_power_w.map(|p| (p - self.cfg.power_target_w).max(0.0)).unwrap_or(0.0),
+                "hardware_writable": false,
+                "note": "软件策略目标（0.15 W 容差）；Intel NPU 驱动只读功率域（canControl=0），Windows 无公开 NPU 硬限幅接口，极端 NPU 负载下不保证低于目标。"
+            },
             "knobs": {
                 "overlay": action.overlay,
                 "ecoqos": action.ecoqos,
@@ -371,6 +421,7 @@ impl Engine {
                 "mock_scenario": self.backend.scenario().unwrap_or_else(|| self.cfg.mock_scenario.clone()),
                 "temp_wall_c": self.cfg.temp_wall_c,
                 "perf_floor": self.cfg.perf_floor,
+                "power_target_w": self.cfg.power_target_w,
             },
             "notes": sample.notes,
             "warnings": self.warnings,
@@ -427,11 +478,16 @@ impl Engine {
                     if let Some(p) = self.plugins.primary_mut() {
                         p.feedback(&sample, &self.cfg, self.cfg.manual_level);
                     }
-                    // 手动设定立即生效一次，不等下一个周期
-                    let action = Action::from_level(self.cfg.manual_level);
+                    // 手动设定立即生效一次，不等下一个周期（仍受软件功耗目标约束）
+                    let (eff_level, _) = apply_power_target(
+                        self.cfg.manual_level,
+                        self.cfg.power_target_w,
+                        sample.package_power_w,
+                    );
+                    let action = Action::from_level(eff_level);
                     let _ = self.backend.apply(&action);
                     self.last_action = Some(action);
-                    self.applied_level = self.cfg.manual_level;
+                    self.applied_level = eff_level;
                     self.save_cfg().map(|_| self.snapshot())
                 }
             }
@@ -463,6 +519,17 @@ impl Engine {
                     Err(anyhow!("性能下限需在 1..5"))
                 } else {
                     self.cfg.perf_floor = p as u8;
+                    self.save_cfg().map(|_| self.snapshot())
+                }
+            }
+            "set_power_target" => {
+                let w = payload.get("power_target_w").and_then(|v| v.as_f64()).unwrap_or(-1.0) as f32;
+                if !w.is_finite() || w < 0.0 || w > 45.0 {
+                    Err(anyhow!("功耗目标需在 0（关闭）或 0.5..45.0 W"))
+                } else if w > 0.0 && w < 0.5 {
+                    Err(anyhow!("功耗目标不能低于 0.5 W；关闭请传 0"))
+                } else {
+                    self.cfg.power_target_w = if w == 0.0 { 0.0 } else { ((w * 10.0).round() / 10.0).clamp(0.5, 45.0) };
                     self.save_cfg().map(|_| self.snapshot())
                 }
             }
@@ -543,8 +610,8 @@ impl Engine {
             self.cfg.theme = v.to_string();
         }
         if let Some(v) = payload.get("sample_interval_ms").and_then(|v| v.as_u64()) {
-            if !(250..=10_000).contains(&v) {
-                return Err(anyhow!("采样周期需在 250..10000 ms"));
+            if !(250..=300_000).contains(&v) {
+                return Err(anyhow!("采样周期需在 250..300000 ms（0.5–300 秒）"));
             }
             self.cfg.sample_interval_ms = v;
         }
@@ -783,5 +850,35 @@ mod tests {
         }
         eng.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn numeric_power_target_lowers_level_and_respects_tolerance() {
+        // 关闭目标时不改档
+        assert_eq!(apply_power_target(4, 0.0, Some(20.0)), (4, false));
+        // 未超过目标 + 0.15 W 容差，不触发
+        assert_eq!(apply_power_target(4, 5.0, Some(5.10)), (4, false));
+        // 轻度超目标降 1 档
+        assert_eq!(apply_power_target(4, 5.0, Some(5.8)), (3, true));
+        // 超出目标 1.5 W 以上直接压到 1 档
+        assert_eq!(apply_power_target(4, 5.0, Some(7.2)), (1, true));
+        // 已是 1 档则保持 1 档但仍标记超限
+        assert_eq!(apply_power_target(1, 5.0, Some(17.0)), (1, true));
+        // 没有功耗读数时不动
+        assert_eq!(apply_power_target(3, 5.0, None), (3, false));
+        // 配置夹紧：0 保持关闭，0.1→0.5，99→45，0.1 W 步进
+        let mut c = Config::default();
+        c.power_target_w = 5.04;
+        c.sanitize();
+        assert_eq!(c.power_target_w, 5.0);
+        c.power_target_w = 0.1;
+        c.sanitize();
+        assert_eq!(c.power_target_w, 0.5);
+        c.power_target_w = 99.0;
+        c.sanitize();
+        assert_eq!(c.power_target_w, 45.0);
+        c.power_target_w = 0.0;
+        c.sanitize();
+        assert_eq!(c.power_target_w, 0.0);
     }
 }

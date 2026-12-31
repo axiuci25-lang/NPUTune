@@ -287,7 +287,7 @@ impl Plugin for NpuPowerPlugin {
                     ready: false,
                     version: "gru-h16-v2".into(),
                     backbone: "ONNX GRU(16) + Rust 线性输出层在线微调".into(),
-                    device: "CPU · ONNX Runtime CPU EP · 1 线程".into(),
+                    device: "未加载（模型初始化失败，已回退规则引擎）".into(),
                     warmup: false,
                     samples: 0,
                     updates: 0,

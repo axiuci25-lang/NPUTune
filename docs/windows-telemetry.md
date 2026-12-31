@@ -28,7 +28,8 @@
 | NPU 专属功耗 `VPU_ENERGY` | 仅 Intel PMT 遥测暴露，Windows 没有公开协议/计数器；真实后端 `npu_power_w` 恒为 `None`，面板 N/A |
 | NPU 频率 `VPU_WORKPOINT` | 同上，`npu_freq_mhz` 恒为 `None`，面板 N/A |
 | NPU 专用温度 | 仅 Intel PMT 遥测；当前用系统热区最大值近似并在界面明确标注 |
-| 直接写 NPU 功耗上限 | IGCL 只覆盖 GPU；Intel IPF / DTT 没有 NPU 参与者；ONNX Runtime 的 Efficient 模式只影响自身会话。`SetPowerLimit` 一类接口不存在公开 Win32 路径，故采用「监控 + 可控旋钮」方案 A |
+| 直接写 NPU 功耗上限 | **实测结论：无公开可写路径**。Level Zero Sysman 只有一个功率域：`defaultLimit=17000 mW`、`minLimit=maxLimit=-1`、`canControl=0`，`zesPowerGetLimitsExt` 返回 0 个 limit 描述符；`zesPowerSetLimits(5000)` 返回 `2013265923`（`0x78000003`，unsupported feature），恢复 17000 同样不支持。L0 频率域 0/1 可写（100–1950 / 100–1200 MHz）但设置后吞吐与实测封装功耗不变。Windows 电源模式叠加层（含 best-power-efficiency）与 OEM WMI `EmdAcpi_PowerPlanMode.SetPowerPlanMode` 在 NPU 重载下封装仍约 17–18 W。故 NPUTune 提供「软件功耗目标」（见 3.3），不宣称硬限幅 |
+| NPU 专属功耗候选（Level Zero 能量计数器） | L0 能量计数器实测待机约 0.044 W、重载约 0.05–0.16 W，与封装 RAPL 增量（非 CPU 部分约 10–11 W）严重不符，判定不可信/统计口径不对，不予展示 |
 
 ## 3. 可控旋钮
 
@@ -54,14 +55,25 @@
 - 目标进程：每个 tick 通过 PDH `\GPU Engine(*)\Utilization Percentage` 中 `engtype_neural` 的实例名解析 PID，仅对存在 NPU 活动实例的进程施加；退出时对所有已施加进程恢复 EcoQoS off。
 - 已在真机验证 `EcoQoS` 字段为 `true`。
 
-### 3.3 其他被否决/未采用
+### 3.3 软件功耗目标（数值 W，如 5.0 W）
+
+- 不是硬件寄存器限幅：目标与实测 RAPL 封装功耗比较，`package_power_w > target + 0.15` 即判定超限并自动降档，`source` 追加 `+power_target` 并告警；配置项 `power_target_w`（0 关闭，0.5–45.0 W，0.1 W 步进），界面、总览策略卡、日志与快照均如实标注 `hardware_writable:false`。
+- 局限：系统处于空闲/轻载时封装功耗可能本就低于目标（不会强行拉高）；极端 NPU 持续满载时，降档只能影响系统能效倾向，无法保证封装功耗压到 5 W。
+
+### 3.4 模型推理设备：Intel NPU（OpenVINO EP）
+
+- ONNX Runtime 1.24.1 官方 OpenVINO 包提供 `OpenVINOExecutionProvider`，`device_type="NPU"` 可把 GRU ONNX 图编译到 AI Boost NPU 并推理；Python 与 Rust（ort 2.0.0-rc.15 `api-24` + `openvino` feature）均实测成功，`EXECUTION_DEVICES` 为 NPU。
+- 随包精简运行库 11 个 DLL（约 40 MB）；启动时用 `SetDllDirectoryW` 指向安装目录，优先 NPU 编译，失败回退 CPU 单线程并在界面标注真实设备。
+
+### 3.5 其他被否决/未采用
 
 - Intel IGCL：仅 GPU，不适用于 NPU。
 - Intel DTT / IPF：无 NPU 参与者。
 - 直接写 MSR/PMT：需要内核驱动与未公开寄存器定义，安全与可维护性不可接受。
+- 第三方内核驱动（PawnIO/WinRing0）：本机未安装，且引入内核依赖与许可/安全负担，不采用。
 
 ## 4. 版本与兼容性
 
 - 仅支持 Windows 10/11 x64。
-- 没有 NPU 的机器：真实后端仍能读取 CPU/RAPL 功耗/温度（缺失项显示 N/A），也可切到 `mock` 后端演示智能调节与模型。
-- 应用自身的 JVM 运行时用 `jlink` 精简（`java.base,java.desktop,java.logging,java.xml,java.prefs,java.naming,jdk.unsupported,jdk.crypto.ec,jdk.zipfs`），随包分发 `onnxruntime.dll`（win-x64）。
+- 没有 NPU 的机器：真实后端仍能读取 CPU/RAPL 功耗/温度（缺失项显示 N/A），模型自动回退 CPU EP 单线程并标注，也可切到 `mock` 后端演示智能调节与模型。
+- 应用自身的 JVM 运行时用 `jlink` 精简（`java.base,java.desktop,java.logging,java.xml,java.prefs,java.naming,jdk.unsupported,jdk.crypto.ec,jdk.zipfs`），随包分发 ONNX Runtime 1.24.1 OpenVINO EP + 精简 OpenVINO NPU 运行库（win-x64，11 个 DLL，约 40 MB）。
