@@ -1,5 +1,6 @@
 //! 真实 Windows 后端（方案 A）：
-//! - NPU 利用率 / 每进程占用：PDH `\GPU Engine(*)\Utilization Percentage` 中 engtype_neural
+//! - NPU 利用率 / 每进程占用：PDH `\GPU Engine(*)\Utilization Percentage` 中 engtype_neural，
+//!   或非 GPU 适配器上的 engtype_compute（Core Ultra 256V 的 AI Boost 以 compute 暴露）
 //! - 功耗：PDH `\Energy Meter(*)\Power`（Windows 自带 Intel RAPL 计数器，单位 mW）
 //!   - `rapl_*_pkg`      → CPU Package（封装总功耗，主指标）
 //!   - `rapl_*_pp0`      → CPU Cores（核心域）
@@ -559,7 +560,10 @@ fn process_name(pid: u32) -> String {
 
 /// 解析 GPU Engine 实例名：
 /// pid_123_luid_0x00000000_0x0000b92a_phys_0_eng_0_engtype_neural
-fn parse_engine_instance(name: &str) -> Option<(u32, String, String)> {
+/// 返回 (pid, adapter_key, engine_key, engtype)：
+/// - adapter_key = `luid_...`（同一适配器的引擎共享）
+/// - engine_key  = `luid_..._phys_0_eng_0`（不含 pid，便于跨进程累加同一引擎）
+fn parse_engine_instance(name: &str) -> Option<(u32, String, String, String)> {
     let lower = name.to_ascii_lowercase();
     let engtype_pos = lower.find("_engtype_")?;
     let engtype = lower[engtype_pos + "_engtype_".len()..].to_string();
@@ -568,7 +572,17 @@ fn parse_engine_instance(name: &str) -> Option<(u32, String, String)> {
     let rest = &prefix[pid_pos + 4..];
     let pid_end = rest.find('_').unwrap_or(rest.len());
     let pid: u32 = rest[..pid_end].parse().ok()?;
-    Some((pid, prefix.to_string(), engtype))
+    let luid_pos = prefix.find("luid_")?;
+    let engine_key = prefix[luid_pos..].to_string();
+    let adapter_key = engine_key.split("_phys_").next().unwrap_or(&engine_key).to_string();
+    Some((pid, adapter_key, engine_key, engtype))
+}
+
+/// NPU 引擎类型识别：
+/// - 驱动可能把 NPU 活动暴露为 engtype_neural（部分机型/驱动）或 engtype_compute（如 Core Ultra 256V 的 AI Boost）；
+/// - compute 只有在“该适配器没有 3D 引擎”时才视为 NPU，避免把核显/独显的通用计算算到 NPU 头上。
+fn is_npu_engine(engtype: &str, adapter_key: &str, gpu_adapters: &HashSet<String>) -> bool {
+    engtype == "neural" || (engtype == "compute" && !gpu_adapters.contains(adapter_key))
 }
 
 pub struct WindowsBackend {
@@ -737,6 +751,15 @@ impl Backend for WindowsBackend {
             // --- NPU 利用率：所有 engtype_neural 引擎实例按 (luid+eng) 分组求和，再取最大 ---
             let gpu_fmt = PDH_FMT_DOUBLE | PDH_FMT_NOCAP100;
             let rows = q.array(self.idx_gpu, gpu_fmt);
+            // 先找出哪些适配器带 3D 引擎（核显/独显），用于区分 compute 引擎归属
+            let mut gpu_adapters: HashSet<String> = HashSet::new();
+            for (name, _val) in &rows {
+                if let Some((_, adapter_key, _, engtype)) = parse_engine_instance(name) {
+                    if engtype == "3d" {
+                        gpu_adapters.insert(adapter_key);
+                    }
+                }
+            }
             let mut groups: BTreeMap<String, f32> = BTreeMap::new();
             let mut per_pid: BTreeMap<u32, BTreeMap<String, f32>> = BTreeMap::new();
             let mut g3d_groups: BTreeMap<String, f32> = BTreeMap::new();
@@ -745,24 +768,19 @@ impl Backend for WindowsBackend {
                 if val <= 0.0 {
                     continue;
                 }
-                if let Some((pid, engine_key, engtype)) = parse_engine_instance(&name) {
-                    match engtype.as_str() {
-                        "neural" => {
-                            let e = groups.entry(engine_key.clone()).or_insert(0.0);
-                            *e += val as f32;
-                            let pe = per_pid.entry(pid).or_default();
-                            let e2 = pe.entry(engine_key).or_insert(0.0);
-                            *e2 += val as f32;
-                        }
-                        "3d" => {
-                            let e = g3d_groups.entry(engine_key).or_insert(0.0);
-                            *e += val as f32;
-                        }
-                        "videodecode" | "videoencode" | "videoprocessing" => {
-                            let e = video_groups.entry(engine_key).or_insert(0.0);
-                            *e += val as f32;
-                        }
-                        _ => {}
+                if let Some((pid, adapter_key, engine_key, engtype)) = parse_engine_instance(&name) {
+                    if is_npu_engine(&engtype, &adapter_key, &gpu_adapters) {
+                        let e = groups.entry(engine_key.clone()).or_insert(0.0);
+                        *e += val as f32;
+                        let pe = per_pid.entry(pid).or_default();
+                        let e2 = pe.entry(engine_key).or_insert(0.0);
+                        *e2 += val as f32;
+                    } else if engtype == "3d" {
+                        let e = g3d_groups.entry(engine_key).or_insert(0.0);
+                        *e += val as f32;
+                    } else if matches!(engtype.as_str(), "videodecode" | "videoencode" | "videoprocessing") {
+                        let e = video_groups.entry(engine_key).or_insert(0.0);
+                        *e += val as f32;
                     }
                 }
             }
@@ -842,7 +860,7 @@ impl Backend for WindowsBackend {
             notes.push("未检测到 ComputeAccelerator 类 NPU 设备".into());
         }
         if npu_util == 0.0 && self.npu_present {
-            notes.push("当前没有 engtype_neural 活动实例（空闲时 NPU 计数器不出现）".into());
+            notes.push("当前没有 NPU 活动实例（engtype_neural 或非 GPU 适配器上的 engtype_compute 均无读数）".into());
         }
         if temp_c.is_some() {
             notes.push("温度为 Windows 热区计数器读数，并非 NPU 专用温度".into());
@@ -1118,6 +1136,36 @@ mod rapl_tests {
         // 多封装序号不影响分类
         assert_eq!(classify_rapl_domain("rapl_package1_pp0"), Some(1));
         assert_eq!(classify_rapl_domain("rapl_package1_dram"), Some(3));
+    }
+}
+
+#[cfg(test)]
+mod engine_tests {
+    use super::{is_npu_engine, parse_engine_instance};
+    use std::collections::HashSet;
+
+    #[test]
+    fn engine_instance_key_groups_by_adapter_engine_without_pid() {
+        let a = parse_engine_instance("pid_14116_luid_0x00000000_0x0000b92a_phys_0_eng_0_engtype_compute").unwrap();
+        let b = parse_engine_instance("pid_999_luid_0x00000000_0x0000b92a_phys_0_eng_0_engtype_compute").unwrap();
+        assert_eq!(a.0, 14116);
+        assert_eq!(b.0, 999);
+        assert_eq!(a.1, b.1, "同一适配器的 adapter_key 应一致");
+        assert_eq!(a.2, b.2, "同一引擎的 engine_key 不应包含 pid");
+        assert_eq!(a.3, "compute");
+    }
+
+    #[test]
+    fn npu_engine_detects_neural_and_non_gpu_compute_adapter() {
+        let mut gpu: HashSet<String> = HashSet::new();
+        gpu.insert("luid_0x00000000_0x0000b4a1".to_string());
+        // 部分驱动直接暴露 neural
+        assert!(is_npu_engine("neural", "luid_0x00000000_0x0000b92a", &gpu));
+        // Core Ultra 256V 的 AI Boost 暴露为独立适配器上的 compute
+        assert!(is_npu_engine("compute", "luid_0x00000000_0x0000b92a", &gpu));
+        // 带 3D 引擎的适配器（核显/独显）上的 compute 不算 NPU
+        assert!(!is_npu_engine("compute", "luid_0x00000000_0x0000b4a1", &gpu));
+        assert!(!is_npu_engine("3d", "luid_0x00000000_0x0000b4a1", &gpu));
     }
 }
 

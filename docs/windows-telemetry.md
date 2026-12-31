@@ -6,7 +6,7 @@
 
 | 指标 | 数据源 | 实测结果 / 说明 |
 | --- | --- | --- |
-| NPU 利用率 | PDH `\GPU Engine(*)\Utilization Percentage` 过滤 `engtype_neural` | 可读；NPU 空闲时没有该实例，此时显示 0% 并在 notes 说明 |
+| NPU 利用率 | PDH `\GPU Engine(*)\Utilization Percentage` 过滤 `engtype_neural`，或独立 NPU 适配器上的 `engtype_compute` | 可读；本机 Core Ultra 7 256V 的 AI Boost 以独立适配器（无 3D 引擎）的 `engtype_compute` 暴露，NPU 压测期间实测约 40%（对照 `engtype_neural` 始终无实例）。实现上先收集带 `engtype_3d` 的 GPU 适配器，再把非 GPU 适配器上的 `compute` 与所有 `neural` 视为 NPU；同引擎跨进程按 `engine_key`（去 PID）累加，避免多进程拆散。NPU 空闲时无活动实例，显示 0% 并在 notes 说明 |
 | CPU 封装 / 核心 / 核显 / 内存功耗 | PDH `\Energy Meter(*)\Power`（RAPL，单位 mW） | 可读：实例名 `rapl_package0_pkg`（Package，空闲数瓦到十余瓦、活跃可达约 27 W）、`rapl_package0_pp0`（CPU 核心，约 0.8–22 W）、`rapl_package0_pp1`（核显/非核心，约 0.1–0.4 W）、`rapl_package0_dram`（内存，约 0.1–0.3 W） |
 | DRAM 功耗 | 同上计数器 `rapl_package0_dram` | 可读（约 0.1–0.3 W），单独列出，不再被误当封装功耗 |
 | 温度 | PDH `\Thermal Zone Information(*)\High Precision Temperature`（0.1 K，取最大热区） | 可读：约 27.9 °C；是系统热区读数，**不是 NPU 专用温度** |
@@ -52,7 +52,7 @@
 ### 3.2 NPU 活跃进程 EcoQoS（辅旋钮）
 
 - API：`OpenProcess(PROCESS_SET_INFORMATION)` + `SetProcessInformation(ProcessPowerThrottling=4)`，结构 `PROCESS_POWER_THROTTLING_STATE { Version=1, ControlMask=1, StateMask=1 }`。
-- 目标进程：每个 tick 通过 PDH `\GPU Engine(*)\Utilization Percentage` 中 `engtype_neural` 的实例名解析 PID，仅对存在 NPU 活动实例的进程施加；退出时对所有已施加进程恢复 EcoQoS off。
+- 目标进程：每个 tick 通过 PDH `\GPU Engine(*)\Utilization Percentage` 中 NPU 活动实例（`engtype_neural` 或独立 NPU 适配器上的 `engtype_compute`）解析 PID，仅对存在 NPU 活动实例的进程施加；退出时对所有已施加进程恢复 EcoQoS off。
 - 已在真机验证 `EcoQoS` 字段为 `true`。
 
 ### 3.3 软件功耗目标（数值 W，如 5.0 W）

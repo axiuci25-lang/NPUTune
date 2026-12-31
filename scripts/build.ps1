@@ -16,6 +16,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+$cargoToml = Get-Content "$root\rust\crates\nputune-core\Cargo.toml" -Raw
+if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw '无法从 Cargo.toml 读取版本号' }
+$appVersion = $Matches[1]
 # 本地工具目录（可设 NPUTUNE_TOOLS 覆盖）；各工具亦可用下方独立环境变量指向任意位置
 $tools = if ($env:NPUTUNE_TOOLS) { $env:NPUTUNE_TOOLS } else { "$env:USERPROFILE\DoubaoWork\tools" }
 
@@ -82,7 +85,7 @@ if (Test-Path $licSrc) {
 }
 
 $common = @(
-    '--name', 'NPUTune', '--app-version', '0.3.0', '--vendor', 'axiuci',
+    '--name', 'NPUTune', '--app-version', $appVersion, '--vendor', 'axiuci',
     '--description', 'NPUTune - Intel NPU power panel',
     '--input', $inputDir, '--main-jar', 'nputune-app.jar', '--main-class', 'com.nputune.MainKt',
     '--icon', "$root\app\src\main\resources\nputune.ico",

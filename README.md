@@ -8,7 +8,7 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D4?logo=windows)
 ![Rust](https://img.shields.io/badge/Rust-core-B7410E?logo=rust&logoColor=white)
 ![Kotlin](https://img.shields.io/badge/UI-Compose%20Multiplatform%20%2B%20Miuix-7F52FF?logo=kotlin&logoColor=white)
-![Version](https://img.shields.io/badge/version-0.3.0-brightgreen)
+![Version](https://img.shields.io/badge/version-0.3.1-brightgreen)
 
 实时监控 NPU 利用率 / CPU 封装功耗（RAPL Package）/ GPU 3D 与视频编解码引擎 / 温度，用 **在 Intel NPU 上运行的 ONNX 小型 GRU 策略模型**（ONNX Runtime OpenVINO EP）+ 6 类专项负载识别 + Rust 在线微调，在用户设定的区间与**精准瓦数目标（如 5.0 W）**内自动选择 1–5 档功耗策略，经 Windows 电源模式叠加层与进程 EcoQoS 落地。**单进程、无 Electron、无本地端口、数据全部保存在本机。**
 
@@ -61,7 +61,7 @@
 
 ## 📥 安装与运行
 
-1. 到 [Releases](../../releases/latest) 下载 **`NPUTune-0.3.0.msi`**。
+1. 到 [Releases](../../releases/latest) 下载 **`NPUTune-0.3.1.msi`**。
 2. 双击安装（按用户安装，无需管理员权限；安装向导中可**自选安装目录**），自动创建开始菜单与桌面快捷方式。
 3. 从开始菜单或桌面启动 **NPUTune**，窗口打开后即可看到实时数据；关闭窗口默认收进托盘，右键托盘图标可显示主面板或退出。
 
@@ -130,20 +130,20 @@ NPUTune/
 ├── rust/crates/nputune-core/
 │   ├── src/             engine / plugin / controller / model / backend(windows,mock) / jni_api
 │   └── assets/          nputune_gru_h16.onnx · last_layer_init.json
-├── python/              模型生成与离线预训练脚本
-├── scripts/             build.ps1 · make_icon.ps1 · JniSmoke.java
-├── docs/                架构设计 · Windows 接口调研 · 截图 · third-party/（ONNX Runtime OpenVINO 许可与第三方声明）
+├── python/              模型生成、离线预训练与压测负载（load_gen.py）
+├── scripts/             build.ps1 · make_icon.ps1 · JniSmoke.java · run-regression.ps1 · test-npu.ps1 · test-msi.ps1 · stress-power-target.ps1
+├── docs/                架构设计 · 测试与压测指南（testing.md）· Windows 接口调研 · 截图 · third-party/（ONNX Runtime OpenVINO 许可与第三方声明）
 ├── LICENSE              MITNC-1.0
 └── README.md
 ```
 
-更多细节见 [`docs/architecture.md`](docs/architecture.md) 与 [`docs/windows-telemetry.md`](docs/windows-telemetry.md)。
+更多细节见 [`docs/architecture.md`](docs/architecture.md)、[`docs/testing.md`](docs/testing.md) 与 [`docs/windows-telemetry.md`](docs/windows-telemetry.md)。
 
 ## 🔍 能读什么、能控什么（诚实披露）
 
 | 能力 | 状态 | 来源 |
 | --- | --- | --- |
-| NPU 利用率 | ✅ 可读 | PDH `GPU Engine` 的 `engtype_neural` 实例（空闲时无实例 → 0%） |
+| NPU 利用率 | ✅ 可读 | PDH `GPU Engine`：`engtype_neural`，或独立 NPU 适配器上的 `engtype_compute`（Core Ultra 256V 的 AI Boost 即此形式；按适配器是否带 3D 引擎区分，避免把核显/独显 compute 算进来），空闲无实例 → 0% |
 | CPU 封装 / 核心 / 核显 / 内存功耗 | ✅ 可读 | PDH `Energy Meter`（RAPL，mW）：`rapl_package0_pkg` / `_pp0` / `_pp1` / `_dram`，按域后缀分类而非前缀 |
 | 温度 | ✅ 可读（系统热区） | PDH `Thermal Zone Information`，并非 NPU 专用温度 |
 | CPU 利用率 / 电池 / 接电 | ✅ 可读 | `GetSystemTimes` / `GetSystemPowerStatus` |
@@ -175,24 +175,33 @@ pwsh -File scripts\build.ps1
 **产物**：
 
 - `dist\app-image\NPUTune\NPUTune.exe`（免安装目录版）
-- `dist\NPUTune-0.3.0.msi`（安装包）
+- `dist\NPUTune-0.3.1.msi`（安装包）
 
 **开发期直接跑**：把 `app\build\libs\nputune-app.jar`、`nputune_core.dll` 与整套 OpenVINO 运行库 DLL 放同一目录，设置 `NPUTUNE_ORT_DLL` 后 `java -jar nputune-app.jar`（或直接运行同目录的 `NPUTune.exe`）。
 
 ## ✅ 测试与验证
 
-| 项目 | 结果 |
-| --- | --- |
-| `cargo test --release`（控制器/模型/引擎/RAPL/配置迁移共 17 个测试，16 个默认运行 + 1 个真机冒烟） | **16 passed, 0 failed（1 ignored 真机冒烟）**；新增 `numeric_power_target_lowers_level_and_respects_tolerance` 覆盖 5 W 目标的 0.15 W 容差、降档、配置 0.1 W 步进与 0.5–45.0 W 夹紧 |
-| 模型 NPU 推理测试（`--nocapture`） | **通过**：`PolicyModel device = NPU · OpenVINO NPU 插件（AI Boost）`，GRU 前向、在线微调、手动强反馈、持久化/重置全过 |
-| `scripts/JniSmoke.java`（真实 DLL + 精简 NPU 运行库） | **通过**：`version=0.3.0`、`model_runs_on_npu=true`、手动 5 档/非法拒绝/智能切换、`set_power_target 5.0` 接受且 `hardware_writable=false`、0.1 W 拒绝、0 关闭、退出恢复 |
-| 隔离开发版（总览 / 功耗 / 模型 / 设置）真机截图 | **通过**：总览与模型页显示 NPU/OpenVINO；功耗页 2 位小数；5 W 预设写入 `config.json`，日志 `source=model+power_target`、`power_target_exceeded=true`；深色 150% DPI 渲染正常 |
-| app-image（无环境变量、同目录 DLL） | **通过**：启动后从安装目录加载 OpenVINO NPU 插件，模型页显示 NPU，运行日志落盘 |
-| MSI 最终包（自定义目录静默安装 → 启动 → 退出 → 卸载） | **通过**：安装 12 个 DLL（核心 + 11 个 NPU 运行库）与 `licenses/` 随包声明；隔离配置设 `power_target_w=5.0` 后启动，日志 `source=model+power_target`、`target=5`、`exceeded=True`；模型页显示 NPU；窗口关闭后恢复原「卓越性能」方案并写回平衡 135/135 项；卸载后目录与卸载项清理干净 |
-| 默认位置最终安装 | **通过**：`%LOCALAPPDATA%\NPUTune\NPUTune.exe` 版本 0.3.0，12 个 DLL + `licenses/LICENSE` + `ThirdPartyNotices.txt` |
-| `real_backend_smoke` / v0.2.0 已通过的电源子设置保护 | 仍保留并通过构建（135 项复制/恢复逻辑本次未改动，最终安装版启动/退出日志确认平衡方案 135/135 写回） |
+详细参数、覆盖点与本机基线见 [`docs/testing.md`](docs/testing.md)。常用入口：
 
-重新运行真机冒烟：设置 `NPUTUNE_ORT_DLL` 指向 `onnxruntime.dll` 后执行 `cargo test --release -- --ignored real_backend_smoke --nocapture`。
+```powershell
+pwsh -NoProfile -File scripts\run-regression.ps1              # 核心 + NPU + JNI + MSI 一键回归
+pwsh -NoProfile -File scripts\run-regression.ps1 -Rebuild     # 先重建 DLL/JAR/MSI 再全量回归
+pwsh -NoProfile -File scripts\test-npu.ps1                    # 真机 NPU 推理回归
+pwsh -NoProfile -File scripts\test-msi.ps1                    # MSI 安装→启动→目标生效→退出恢复→JNI→卸载
+pwsh -NoProfile -File scripts\stress-power-target.ps1 -Mode npu -Seconds 60 -PowerTargetW 5
+```
+
+| 项目 | 结果（2026-12-31 真机复验） |
+| --- | --- |
+| `cargo test --release` | **23 passed, 0 failed, 2 ignored**：新增 `power_target_command_validates_persists_and_logs`、`sample_interval_setting_accepts_full_ui_range`、`engine_tests`（GPU Engine 实例解析/NPU 引擎判定）、`power_target_alert_cooldown_ignores_varying_readings`、`alert_cooldown_key_normalizes_varying_numbers`、`manifest_declares_software_power_target_and_power_subsets` 等 |
+| `scripts\test-npu.ps1` | **通过**：`PolicyModel device = NPU · OpenVINO NPU 插件（AI Boost）`，GRU 在 NPU 上连续前向且概率归一化 |
+| JNI 冒烟 `scripts\JniSmoke.java` | **通过**：`model_runs_on_npu=true`、`set_power_target 5.0` 接受、`hardware_writable=false`、非法目标拒绝、退出恢复 |
+| `scripts\test-msi.ps1`（隔离安装 → 运行 → 卸载） | **通过**：安装 0.3.1、12 个 DLL 与许可声明；0.5 W 目标触发 `source=model+power_target`、`level=1`、实测 4.06 W；关闭后电源方案恢复；安装目录 JNI 探针全过；卸载清理干净 |
+| `scripts\stress-power-target.ps1` 压测 | **通过**：CPU 15s（5 W 目标）avg 29.43 W / L1 / 超限 100%；NPU 10s avg 14.05 W、NPU 利用率均值 40.1%、负载分类 npu 19/24、L1；报告与原始样本在 `build\stress\run-*\` |
+| 测试驱动修复 | ① 快照 `level.source` 补齐 `+power_target`（与日志一致）；② 本机 NPU 利用率改读独立适配器 `engtype_compute` 并把 `engine_key` 去掉 PID，多进程同引擎可正确累加；③ 告警冷却键归一化读数/档位数字，修复超限/高温告警因功率或温度数值每周期变化而绕过 30/60 秒冷却、每个采样周期重复刷屏；④ 插件清单补齐 `control:software_power_target`、`control:power_subsets` 与软件功耗目标旋钮 |
+| MSI 最终包 | `dist\NPUTune-0.3.1.msi`（109.6 MB，114,972,376 字节，sha256 `41b591129e999b0ffcc9b97a4191f0b2175bcccb2e1eb6645bbc2e5887ab79c7`）；本机默认位置 `%LOCALAPPDATA%\NPUTune` 已装回最新构建（ProductVersion 0.3.1） |
+
+> 5 W 是软件策略目标（超限降档并告警），不是硬件寄存器硬限幅；压测满载时封装功耗仍高于 5 W 属正常物理限制，报告如实展示。
 
 ## 📁 数据位置
 

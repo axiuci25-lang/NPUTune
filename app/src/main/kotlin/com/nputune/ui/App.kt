@@ -596,7 +596,7 @@ fun NpuTuneApp(exePath: String, dataDir: String) {
 @Composable
 private fun AppTopBar(snap: JsonObject?) {
     val p = LocalPalette.current
-    val version = snap?.str("version", "0.3.0") ?: "0.3.0"
+    val version = snap?.str("version", "0.3.1") ?: "0.3.1"
     Column(
         Modifier.fillMaxWidth().padding(top = 14.dp, bottom = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1221,7 +1221,7 @@ private fun PowerPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
 
     // NPU 活跃进程
     TechCard(modifier = Modifier.fillMaxWidth()) {
-        SectionHeader("NPU 活跃进程", "来自 PDH GPU Engine 的 engtype_neural 实例")
+        SectionHeader("NPU 活跃进程", "来自 PDH GPU Engine 的 engtype_neural 或独立 NPU 适配器 engtype_compute 实例")
         Spacer(Modifier.height(14.dp))
         if (procs.isEmpty()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1232,7 +1232,7 @@ private fun PowerPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
                 Column {
                     Txt("当前没有 NPU 活动实例", color = p.text, size = 13, weight = FontWeight.Medium)
                     Spacer(Modifier.height(3.dp))
-                    Txt("NPU 空闲或当前没有进程调用 engtype_neural 计数器（空闲时计数器不出现，并非异常）。", color = p.subText, size = 12)
+                    Txt("NPU 空闲或当前没有进程调用 engtype_neural / NPU 适配器 engtype_compute 计数器（空闲时计数器不出现，并非异常）。", color = p.subText, size = 12)
                 }
             }
         } else {

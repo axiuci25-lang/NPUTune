@@ -98,6 +98,16 @@ impl PluginManager {
 pub const PLUGIN_ID: &str = "npu.power";
 const WARMUP_TICKS: u64 = 8;
 
+/// 告警冷却键：去掉消息里的数字/符号，避免“封装功耗 17.2 W…/18.5 W…”或“温度 85.0°C/86.0°C”
+/// 因每次读数不同而生成新键，导致 30/60 秒冷却形同虚设、每个采样周期都重复刷同一条告警。
+pub fn alert_cooldown_key(message: &str) -> String {
+    message
+        .chars()
+        .filter(|c| !c.is_ascii_digit() && !matches!(c, '.' | '-' | '+'))
+        .take(24)
+        .collect()
+}
+
 pub struct NpuPowerPlugin {
     model: Option<PolicyModel>,
     model_error: Option<String>,
@@ -133,7 +143,7 @@ impl NpuPowerPlugin {
     }
 
     fn push_alert_internal(&mut self, ts_ms: u64, severity: &str, message: &str, force: bool) {
-        let key: String = message.chars().take(24).collect();
+        let key: String = alert_cooldown_key(message);
         if !force {
             if let Some(last) = self.alert_cooldown.get(&key) {
                 if ts_ms.saturating_sub(*last) < 60_000 {
@@ -171,7 +181,9 @@ impl Plugin for NpuPowerPlugin {
                 "telemetry:temperature".into(),
                 "telemetry:gpu_video_engine".into(),
                 "control:power_overlay".into(),
+                "control:power_subsets".into(),
                 "control:process_ecoqos".into(),
+                "control:software_power_target".into(),
                 "policy:heuristic".into(),
                 "policy:load_classifier".into(),
                 "policy:onnx_gru_online".into(),
@@ -179,7 +191,9 @@ impl Plugin for NpuPowerPlugin {
             ],
             knobs: vec![
                 "Windows 电源模式叠加层（节能 / 平衡 / 性能）".into(),
+                "处理器电源子设置（最小/最大处理器状态）".into(),
                 "NPU 活跃进程效率模式（EcoQoS）".into(),
+                "软件功耗目标（0.5–45.0 W，0.1 W 步进）".into(),
             ],
         }
     }
@@ -379,5 +393,29 @@ impl Plugin for NpuPowerPlugin {
             "get_alerts" => Some(Ok(json!(self.alerts.iter().cloned().collect::<Vec<_>>()))),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alert_cooldown_key_normalizes_varying_numbers() {
+        let a = alert_cooldown_key("封装功耗 17.23 W 超过目标 5.00 W，已降至 1 档；Windows 不支持写入 NPU 硬功耗上限");
+        let b = alert_cooldown_key("封装功耗 18.86 W 超过目标 5.00 W，已降至 1 档；Windows 不支持写入 NPU 硬功耗上限");
+        assert_eq!(a, b, "读数/档位数字变化不应产生新的冷却键");
+        let c = alert_cooldown_key("策略模型推理失败：bad input");
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn manifest_declares_software_power_target_and_power_subsets() {
+        let dir = std::env::temp_dir();
+        let plugin = NpuPowerPlugin::new(&dir, dir.join("missing-ort.dll").as_path());
+        let m = plugin.manifest();
+        assert!(m.capabilities.iter().any(|c| c == "control:software_power_target"));
+        assert!(m.capabilities.iter().any(|c| c == "control:power_subsets"));
+        assert!(m.knobs.iter().any(|k| k.contains("软件功耗目标") && k.contains("0.5–45.0 W")));
     }
 }

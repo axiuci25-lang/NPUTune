@@ -263,6 +263,16 @@ impl PolicyModel {
         })
     }
 
+    /// 当前会话实际使用的推理设备描述（例如 `NPU · OpenVINO NPU 插件（AI Boost）`）。
+    pub fn device(&self) -> &str {
+        &self.device
+    }
+
+    /// 是否真正运行在 NPU 上（CPU 回退描述中包含“NPU 不可用回退”，需排除）。
+    pub fn runs_on_npu(&self) -> bool {
+        self.device.contains("NPU") && !self.device.contains("回退")
+    }
+
     fn init_layer_from_embedded() -> ([[f32; LAST_IN_DIM]; OUT_DIM], [f32; OUT_DIM]) {
         let parsed: InitJson = serde_json::from_str(INIT_LAST_LAYER).expect("内嵌初始权重 JSON 损坏");
         assert_eq!(parsed.input_dim, LAST_IN_DIM, "离线训练的策略头维度与 Rust 侧不一致");
@@ -717,14 +727,14 @@ mod tests {
                 return Some(p);
             }
         }
-        let fallback = PathBuf::from(
-            r"C:\Users\Administrator\DoubaoWork\tools\ort_nuget\runtimes\win-x64\native\onnxruntime.dll",
-        );
-        if fallback.exists() {
-            Some(fallback)
-        } else {
-            None
-        }
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let fallbacks = [
+            manifest_dir.join("../../../build/ort_npu_runtime/onnxruntime.dll"),
+            PathBuf::from(
+                r"C:\Users\Administrator\DoubaoWork\tools\ort_nuget\runtimes\win-x64\native\onnxruntime.dll",
+            ),
+        ];
+        fallbacks.into_iter().find(|p| p.exists())
     }
 
     #[test]
@@ -775,6 +785,33 @@ mod tests {
         assert_eq!(m3.updates, 0);
         assert_eq!(m3.reset_count, 1);
         assert_eq!(m3.param_drift(), 0.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 真机 NPU 回归：需要 Intel NPU、ONNX Runtime 1.24 OpenVINO EP 与精简运行库。
+    /// 由 `scripts/test-npu.ps1` 通过 `--ignored` 显式运行；没有 NPU 的机器不会在默认测试里误报。
+    #[test]
+    #[ignore = "需要 Intel NPU 与 OpenVINO NPU 插件，由 scripts/test-npu.ps1 在真机运行"]
+    fn gru_really_runs_on_intel_npu() {
+        let dll = ort_dll_path().expect("找不到 onnxruntime.dll：请设置 NPUTUNE_ORT_DLL");
+        let dir = std::env::temp_dir().join(format!("nputune_test_npu_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut m = PolicyModel::new(&dir, &dll).expect("NPU 模型加载失败");
+        let dev = m.device().to_string();
+        println!("PolicyModel device = {dev}");
+        assert!(m.runs_on_npu(), "GRU 未运行在 NPU 上，实际设备：{dev}");
+        assert!(dev.contains("OpenVINO"), "设备描述缺少 OpenVINO：{dev}");
+        let f = [0.6, 0.4, 0.5, -0.2, 0.3, 1.0, 0.9, 0.0, 1.0, 0.4, 0.05, 0.0, 1.0, 0.0];
+        let raw = [60.0, 14.0, 48.0, 32.0, 30.0, 1.0, 90.0, 1.0, 5.0, 2.0, 5.0, 0.0, 1.0, 0.0];
+        for _ in 0..3 {
+            let out = m.infer(&f, &raw).expect("NPU 推理失败");
+            assert!((1..=5).contains(&out.suggested_level));
+            let sum: f32 = out.probs.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-4, "NPU 概率和异常: {sum}");
+            assert!(out.probs.iter().all(|v| v.is_finite()));
+        }
+        let st = m.status(true, 0, None);
+        assert!(st.device.contains("NPU"), "状态中的设备不是 NPU: {}", st.device);
         let _ = fs::remove_dir_all(&dir);
     }
 }

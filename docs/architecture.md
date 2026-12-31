@@ -32,9 +32,9 @@ NPUTune 是一个 Windows 托盘常驻的 **Intel NPU 功耗调节面板**：Rus
 | `rust/crates/nputune-core/` | Rust 核心动态库（cdylib），内嵌 ONNX 模型与初始权重 |
 | `rust/crates/nputune-core/assets/` | `nputune_gru_h16.onnx`（6475 B，GRU 骨干）、`last_layer_init.json`（离线预训练策略头，30→5） |
 | `app/` | Kotlin + Compose Multiplatform + Miuix 桌面前端（Gradle 9.9.4 / Kotlin 2.5.0 / Compose 1.13.0 / jvmToolchain 21） |
-| `python/` | 模型生成与离线预训练脚本（`make_model.py`、`train_offline.py`） |
-| `scripts/` | `build.ps1` 一键构建、`make_icon.ps1` 生成 ICO、`JniSmoke.java` JNI 冒烟测试 |
-| `docs/` | 本文档、Windows 接口调研、真实截图 |
+| `python/` | 模型生成与离线预训练脚本（`make_model.py`、`train_offline.py`）与压测负载 `load_gen.py` |
+| `scripts/` | `build.ps1` 一键构建、`make_icon.ps1` 生成 ICO、`JniSmoke.java` JNI 冒烟、`run-regression.ps1` 一键回归、`test-npu.ps1` NPU 真机回归、`test-msi.ps1` MSI 自动化验证、`stress-power-target.ps1` 功耗目标压测 |
+| `docs/` | 本文档、测试与压测指南（`testing.md`）、Windows 接口调研（`windows-telemetry.md`）、真实截图 |
 
 ## 插件框架
 
@@ -53,9 +53,9 @@ pub trait Plugin: Send {
 
 `npu.power` 清单（快照中的 `plugins[]`）：
 
-- **id** `npu.power`，**name** `NPU 功耗面板`，**version** `0.3.0`
-- **capabilities**：`telemetry:npu_util` `telemetry:package_power` `telemetry:temperature` `telemetry:gpu_video` `control:power_overlay` `control:power_subsets` `control:process_ecoqos` `control:software_power_target` `policy:heuristic` `policy:onnx_gru_online` `policy:explainable` `policy:load_classifier`
-- **knobs**：Windows 电源模式叠加层（节能/平衡/性能）；NPU 活跃进程效率模式（EcoQoS）；软件功耗目标（0.5–45.0 W，0.1 W 步进）
+- **id** `npu.power`，**name** `NPU 功耗面板`，**version** `0.3.1`
+- **capabilities**：`telemetry:npu_util` `telemetry:package_power` `telemetry:temperature` `telemetry:gpu_video_engine` `control:power_overlay` `control:power_subsets` `control:process_ecoqos` `control:software_power_target` `policy:heuristic` `policy:onnx_gru_online` `policy:explainable` `policy:load_classifier`
+- **knobs**：Windows 电源模式叠加层（节能/平衡/性能）；处理器电源子设置（最小/最大处理器状态）；NPU 活跃进程效率模式（EcoQoS）；软件功耗目标（0.5–45.0 W，0.1 W 步进）
 
 ## 智能策略模型
 
@@ -130,7 +130,9 @@ pub trait Plugin: Send {
 
 ## 测试
 
-- `cargo test --release`（17 个测试：16 个默认运行 + 1 个 ignored 真机冒烟）：控制器规则/特征/负载分类/区间约束；模型（NPU 设备加载、GRU 前向、在线微调、手动强反馈、重置/持久化、输入维度校验）；引擎（mock 端到端、温度墙保护、无模型告警回退、软件功耗目标降档与容差/配置夹紧、后端事件日志）；RAPL 域分类回归。
-- `cargo test --release real_backend_smoke -- --ignored --nocapture`：真机（Core Ultra 7 256V / Intel AI Boost NPU）读取、135 项电源子设置复制/恢复与事件日志验证。
-- `scripts/JniSmoke.java`：真实 DLL 的 JNI 初始化、快照、手动档位、非法参数拒绝、智能模式切换、退出恢复。
-- 安装包：MSI 静默安装到自定义目录 → 启动 → 确认模型推理与电源方案切换 → 正常退出恢复原方案 → 卸载清理干净。
+- `cargo test --release`（当前 23 passed, 0 failed, 2 ignored）：控制器规则/特征/负载分类/区间约束；模型（NPU 设备加载、GRU 前向、在线微调、手动强反馈、重置/持久化、输入维度校验）；引擎（mock 端到端、温度墙保护、无模型告警回退、软件功耗目标降档与容差/配置夹紧、采样周期 250–300000 ms 边界、后端事件日志、快照 `source` 与日志一致、告警冷却键对变化读数稳定）；RAPL 域分类回归；插件清单能力/旋钮；GPU Engine 实例名解析与 NPU 引擎判定（`engtype_neural` 或非 GPU 适配器上的 `engtype_compute`，`engine_key` 不含 PID）。
+- `scripts\test-npu.ps1`：运行被默认忽略的 `gru_really_runs_on_intel_npu`，要求 GRU 在 Intel NPU（OpenVINO EP）上完成前向并输出归一化概率。
+- `scripts\JniSmoke.java`（或 `run-regression.ps1` 第 3 步）：真实 DLL 的 JNI 初始化、快照、手动档位、非法参数拒绝、智能模式切换、`set_power_target`（5.0 W 接受、0.1 W 拒绝、0 关闭、`hardware_writable=false`）、退出恢复。
+- `scripts\test-msi.ps1`：MSI 静默安装到隔离目录 → 版本/12 DLL/许可校验 → 隔离配置启动并断言 NPU 模型与 0.5 W 软件功耗目标生效（超限降档、`source=model+power_target`）→ 正常退出恢复电源方案 → 安装目录 JNI 探针 → 卸载清理干净。
+- `scripts\stress-power-target.ps1` + `python\load_gen.py`：CPU/NPU/混合负载压测，解析 JSONL 输出 `build\stress\run-*\summary.{json,txt}`（封装功耗分布、超目标占比、档位/负载分类、NPU 利用率）。
+- 完整用法、参数、基线结果与故障排查见 [`docs/testing.md`](testing.md)。

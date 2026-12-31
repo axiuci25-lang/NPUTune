@@ -5,7 +5,7 @@ use crate::backend::{create_backend, now_ms, Action, Backend, Sample};
 use crate::config::Config;
 use crate::controller::LoadClass;
 use crate::logging::JsonlLogger;
-use crate::plugin::{Alert, NpuPowerPlugin, PluginDecision, PluginManager, PLUGIN_ID};
+use crate::plugin::{alert_cooldown_key, Alert, NpuPowerPlugin, PluginDecision, PluginManager, PLUGIN_ID};
 use crate::APP_VERSION;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
@@ -29,6 +29,7 @@ pub struct Engine {
     last_decision: Option<PluginDecision>,
     last_action: Option<Action>,
     applied_level: u8,
+    applied_source: String,
     tick_count: u64,
     last_tick_ms: u64,
     started_ms: u64,
@@ -181,6 +182,7 @@ impl Engine {
             last_decision: None,
             last_action: None,
             applied_level: 3,
+            applied_source: "init".into(),
             tick_count: 0,
             last_tick_ms: 0,
             started_ms,
@@ -191,7 +193,7 @@ impl Engine {
 
     fn push_alert(&mut self, severity: &str, message: &str, source: &str) {
         let ts = now_ms();
-        let key: String = format!("{}:{}", source, message.chars().take(28).collect::<String>());
+        let key: String = format!("{}:{}", source, alert_cooldown_key(message));
         if let Some(last) = self.alert_cooldown.get(&key) {
             if ts.saturating_sub(*last) < 30_000 {
                 return;
@@ -257,6 +259,7 @@ impl Engine {
             }
         }
         self.applied_level = level;
+        self.applied_source = source.clone();
         let action = Action::from_level(level);
         if let Err(e) = self.backend.apply(&action) {
             self.push_alert("error", &format!("应用档位 {level} 失败：{e}"), "backend");
@@ -305,14 +308,7 @@ impl Engine {
     }
 
     fn level_source(&self) -> (u8, String) {
-        if self.cfg.mode == "manual" {
-            (self.applied_level, "manual".into())
-        } else {
-            match &self.last_decision {
-                Some(d) => (self.applied_level, d.source.clone()),
-                None => (self.applied_level, "init".into()),
-            }
-        }
+        (self.applied_level, self.applied_source.clone())
     }
 
     pub fn snapshot(&self) -> Value {
@@ -479,7 +475,7 @@ impl Engine {
                         p.feedback(&sample, &self.cfg, self.cfg.manual_level);
                     }
                     // 手动设定立即生效一次，不等下一个周期（仍受软件功耗目标约束）
-                    let (eff_level, _) = apply_power_target(
+                    let (eff_level, target_exceeded) = apply_power_target(
                         self.cfg.manual_level,
                         self.cfg.power_target_w,
                         sample.package_power_w,
@@ -488,6 +484,7 @@ impl Engine {
                     let _ = self.backend.apply(&action);
                     self.last_action = Some(action);
                     self.applied_level = eff_level;
+                    self.applied_source = if target_exceeded { "manual+power_target".into() } else { "manual".into() };
                     self.save_cfg().map(|_| self.snapshot())
                 }
             }
@@ -880,5 +877,95 @@ mod tests {
         c.power_target_w = 0.0;
         c.sanitize();
         assert_eq!(c.power_target_w, 0.0);
+    }
+
+    #[test]
+    fn power_target_command_validates_persists_and_logs() {
+        let dir = std::env::temp_dir().join(format!("nputune_engine_test_target_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut eng = engine_for_test(&dir, mock_cfg());
+        assert_eq!(eng.handle_command(&json!({"cmd":"set_mode","mode":"manual"}))["ok"], true);
+        assert_eq!(eng.handle_command(&json!({"cmd":"set_manual_level","level":5}))["ok"], true);
+
+        // 5.0 W 接受并持久化，快照明确标注不可写硬件
+        let r = eng.handle_command(&json!({"cmd":"set_power_target","power_target_w":5.0}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["data"]["power_target"]["w"], 5.0);
+        assert_eq!(r["data"]["power_target"]["enabled"], true);
+        assert_eq!(r["data"]["power_target"]["hardware_writable"], false);
+        assert_eq!(r["data"]["settings"]["power_target_w"], 5.0);
+
+        // 非法值必须拒绝
+        assert_eq!(eng.handle_command(&json!({"cmd":"set_power_target","power_target_w":0.1}))["ok"], false);
+        assert_eq!(eng.handle_command(&json!({"cmd":"set_power_target","power_target_w":45.1}))["ok"], false);
+
+        // 0.5 W 低于 mock 封装功耗：tick 必须降档并告警、日志落字段
+        assert_eq!(eng.handle_command(&json!({"cmd":"set_power_target","power_target_w":0.5}))["ok"], true);
+        eng.tick();
+        let snap = eng.snapshot();
+        assert_eq!(snap["power_target"]["enabled"], true);
+        assert_eq!(snap["power_target"]["exceeded"], true);
+        assert!(snap["power_target"]["over_w"].as_f64().unwrap() > 0.0);
+        let lvl = snap["level"]["current"].as_u64().unwrap();
+        assert!(lvl <= 4, "超目标后应降档，实际 {lvl}");
+        assert!(snap["level"]["source"].as_str().unwrap().contains("+power_target"));
+        let alerts = snap["alerts"].as_array().unwrap();
+        assert!(alerts.iter().any(|a| a["message"].as_str().unwrap_or("").contains("超过目标")));
+        let target_alerts = |s: &Value| s["alerts"].as_array().unwrap().iter().filter(|a| a["source"] == "power_target").count();
+        assert_eq!(target_alerts(&snap), 1);
+        // 继续 tick（读数随档位/时间变化）时，冷却期内不得重复新增 power_target 告警
+        eng.tick();
+        let snap2 = eng.snapshot();
+        assert!(snap2["power_target"]["exceeded"].as_bool().unwrap());
+        assert_eq!(target_alerts(&snap2), 1, "同一超限告警 30 秒内不应随读数变化重复入库");
+
+        let cfg: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+        assert_eq!(cfg["power_target_w"], 0.5);
+        let log_text = std::fs::read_to_string(dir.join("logs").join("nputune.jsonl")).unwrap();
+        let last: Value = serde_json::from_str(log_text.lines().last().unwrap()).unwrap();
+        assert_eq!(last["power_target_w"], 0.5);
+        assert_eq!(last["power_target_exceeded"], true);
+
+        // 0 关闭：后续 tick 不再带目标来源
+        let r = eng.handle_command(&json!({"cmd":"set_power_target","power_target_w":0.0}));
+        assert_eq!(r["ok"], true);
+        let snap = r["data"].clone();
+        assert_eq!(snap["power_target"]["enabled"], false);
+        assert!(!snap["power_target"]["exceeded"].as_bool().unwrap());
+        eng.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sample_interval_setting_accepts_full_ui_range() {
+        let dir = std::env::temp_dir().join(format!("nputune_engine_test_interval_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut eng = engine_for_test(&dir, mock_cfg());
+        let r = eng.handle_command(&json!({"cmd":"set_settings","sample_interval_ms":300000}));
+        assert_eq!(r["ok"], true, "300 秒自定义采样应被接受: {r}");
+        assert_eq!(r["data"]["settings"]["sample_interval_ms"], 300000);
+        assert_eq!(eng.handle_command(&json!({"cmd":"set_settings","sample_interval_ms":500}))["ok"], true);
+        assert_eq!(eng.handle_command(&json!({"cmd":"set_settings","sample_interval_ms":300001}))["ok"], false);
+        assert_eq!(eng.handle_command(&json!({"cmd":"set_settings","sample_interval_ms":249}))["ok"], false);
+        eng.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn power_target_alert_cooldown_ignores_varying_readings() {
+        let dir = std::env::temp_dir().join(format!("nputune_engine_test_alert_cooldown_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut eng = engine_for_test(&dir, mock_cfg());
+        let msg_a = "封装功耗 17.23 W 超过目标 5.00 W，已降至 1 档；Windows 不支持写入 NPU 硬功耗上限";
+        let msg_b = "封装功耗 18.86 W 超过目标 5.00 W，已降至 1 档；Windows 不支持写入 NPU 硬功耗上限";
+        eng.push_alert("warn", msg_a, "power_target");
+        eng.push_alert("warn", msg_b, "power_target");
+        let hits = eng.alerts.iter().filter(|a| a.source == "power_target").count();
+        assert_eq!(hits, 1, "同一目标超限告警在 30 秒冷却内不应因读数变化重复入库: {:?}", eng.alerts);
+        // 不同来源/不同类别的告警不应被错误合并
+        eng.push_alert("error", msg_b, "backend");
+        assert_eq!(eng.alerts.len(), 2);
+        eng.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
