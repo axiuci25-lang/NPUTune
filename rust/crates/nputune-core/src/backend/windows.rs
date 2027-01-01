@@ -10,12 +10,13 @@
 //! - 温度：PDH `\Thermal Zone Information(*)\High Precision Temperature`（0.1K）
 //! - CPU 利用率：GetSystemTimes
 //! - 电源状态：GetSystemPowerStatus
-//! - 可控旋钮：Windows 电源模式叠加层（PowerSetActiveOverlayScheme）+ NPU 活跃进程 EcoQoS
+//! - 可控旋钮：当前活动电源方案的处理器子组（最小/最大处理器状态、核心数上限、睿频模式）+ NPU 活跃进程 EcoQoS。
+//!   只在当前电源方案内写上述 5 项处理器设置并回读校验；不切换电源方案、不设置叠加层、不改亮度/息屏/睡眠等任何其它设置。
 //!
 //! 注意：Windows 没有公开接口读取 Intel NPU 专属功耗/频率/温度，也没有公开接口
 //! 写入 NPU 功耗上限；这四个字段在真实后端里保持 None / 不写入。
 
-use super::{Action, Backend, ProcessNpu, Sample};
+use super::{Action, Backend, CpuCapProfile, ProcessNpu, Sample};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_void;
 use std::path::Path;
@@ -207,20 +208,6 @@ struct Guid {
     data4: [u8; 8],
 }
 
-const GUID_BALANCED: Guid = Guid { data1: 0, data2: 0, data3: 0, data4: [0; 8] };
-const GUID_BEST_POWER_EFFICIENCY: Guid = Guid {
-    data1: 0x961c_c777,
-    data2: 0x2547,
-    data3: 0x4f9d,
-    data4: [0x81, 0x74, 0x7d, 0x86, 0x18, 0x1b, 0x8a, 0x7a],
-};
-const GUID_BEST_PERFORMANCE: Guid = Guid {
-    data1: 0xded5_74b5,
-    data2: 0x45a0,
-    data3: 0x4f42,
-    data4: [0x87, 0x37, 0x46, 0x34, 0x5c, 0x09, 0xc2, 0x38],
-};
-
 #[link(name = "kernel32")]
 extern "system" {
     fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
@@ -235,11 +222,8 @@ extern "system" {
 
 #[link(name = "powrprof")]
 extern "system" {
-    fn PowerGetEffectiveOverlayScheme(out: *mut Guid) -> u32;
-    fn PowerSetActiveOverlayScheme(scheme: *const Guid) -> u32;
     fn PowerSetActiveScheme(user_root: *mut c_void, scheme: *const Guid) -> u32;
     fn PowerGetActiveScheme(user_root: *mut c_void, scheme: *mut *mut Guid) -> u32;
-    fn PowerDuplicateScheme(root_key: *mut c_void, src: *const Guid, dst: *mut *mut Guid) -> u32;
     fn PowerReadACValueIndex(
         root_key: *mut c_void,
         scheme: *const Guid,
@@ -268,18 +252,9 @@ extern "system" {
         setting: *const Guid,
         value: u32,
     ) -> u32;
-    fn PowerEnumerate(
-        root_key: *mut c_void,
-        scheme: *const Guid,
-        subgroup: *const Guid,
-        access: u32,
-        index: u32,
-        buffer: *mut u8,
-        size: *mut u32,
-    ) -> u32;
 }
 
-/// 平衡电源方案（唯一支持 Windows 电源模式叠加层的基础方案）
+/// 内置「平衡」电源方案（仅用于日志可读标签，不参与任何控制写入）
 const SCHEME_BALANCED: Guid = Guid {
     data1: 0x381b_4222,
     data2: 0xf694,
@@ -287,61 +262,86 @@ const SCHEME_BALANCED: Guid = Guid {
     data4: [0x96, 0x85, 0xff, 0x5b, 0xb2, 0x60, 0xdf, 0x2e],
 };
 
-/// 显示子系统（SUB_VIDEO）与需要跨方案保留的显示设置：
-/// 切到“平衡”承载叠加层时，Windows 会改用平衡方案自己的亮度/关屏超时，
-/// 导致每次启动屏幕亮度被改写；这里在切换前把当前方案的显示设置复制过去。
+/// 处理器子系统（SUB_PROCESSOR）
+const GUID_PROCESSOR_SUBGROUP: Guid = Guid {
+    data1: 0x5453_3251, data2: 0x82be, data3: 0x4824,
+    data4: [0x96, 0xc1, 0x47, 0xb6, 0x0b, 0x74, 0x0d, 0x00],
+};
+/// 最小处理器状态（PROCTHROTTLEMIN，%）
+const GUID_PROCTHROTTLEMIN: Guid = Guid {
+    data1: 0x893d_ee8e, data2: 0x2bef, data3: 0x41e0,
+    data4: [0x89, 0xc6, 0xb5, 0x5d, 0x09, 0x29, 0x96, 0x4c],
+};
+/// 最大处理器状态（PROCTHROTTLEMAX，%）
+const GUID_PROCTHROTTLEMAX: Guid = Guid {
+    data1: 0xbc50_38f7, data2: 0x23e0, data3: 0x4960,
+    data4: [0x96, 0xda, 0x33, 0xab, 0xaf, 0x59, 0x35, 0xec],
+};
+/// 最小/最大处理器核心数（CPMINCORES / CPMAXCORES，%）：限制参与调度的核心占比，实测 25% + 关睿频可把满载压到约 5.3 W
+const GUID_CPMINCORES: Guid = Guid {
+    data1: 0x0cc5_b647, data2: 0xc1df, data3: 0x4637,
+    data4: [0x89, 0x1a, 0xde, 0xc3, 0x5c, 0x31, 0x85, 0x83],
+};
+const GUID_CPMAXCORES: Guid = Guid {
+    data1: 0xea06_2031, data2: 0x0e34, data3: 0x4ff1,
+    data4: [0x9b, 0x6d, 0xeb, 0x10, 0x59, 0x33, 0x40, 0x28],
+};
+/// 处理器性能提升模式（PERFBOOSTMODE）：0=关闭（实测让 PROCTHROTTLEMAX 真正生效），1=启用，2=激进（系统卓越性能默认）
+const GUID_PERFBOOSTMODE: Guid = Guid {
+    data1: 0xbe33_7238, data2: 0x0d82, data3: 0x4146,
+    data4: [0xa9, 0x60, 0x4f, 0x37, 0x49, 0xd4, 0x70, 0xc7],
+};
+/// 以下显示/睡眠等 GUID 与只读枚举仅用于真机回归断言：
+/// 验证 NPUTune 写入处理器限制档前后，亮度/息屏/睡眠以及其它所有子设置逐项保持不变。
+#[cfg(test)]
 const GUID_VIDEO_SUBGROUP: Guid = Guid {
     data1: 0x7516_b95f,
     data2: 0xf776,
     data3: 0x4464,
     data4: [0x8c, 0x53, 0x06, 0x16, 0x7f, 0x40, 0xcc, 0x99],
 };
-/// 显示器亮度（VIDEONORMALLEVEL，百分比）
-#[allow(dead_code)]
+#[cfg(test)]
 const GUID_VIDEO_BRIGHTNESS: Guid = Guid {
     data1: 0xaded_5e82,
     data2: 0xb909,
     data3: 0x4619,
     data4: [0x99, 0x49, 0xf5, 0xd7, 0x1d, 0xac, 0x0b, 0xcb],
 };
-/// 在此时间后关闭显示（VIDEOIDLE，秒）
-#[allow(dead_code)]
+#[cfg(test)]
 const GUID_VIDEO_IDLE: Guid = Guid {
     data1: 0x3c0b_c021,
     data2: 0xc8a8,
     data3: 0x4e07,
     data4: [0xa9, 0x73, 0x6b, 0x14, 0xcb, 0xcb, 0x2b, 0x7e],
 };
-
-/// 处理器子系统（SUB_PROCESSOR），以及睡眠 / 硬盘 / 电池 / PCIe / 按钮等用户可感知的子系统。
-/// 切到“平衡”承载叠加层前，把当前这些子系统的全部 AC/DC 子设置复制过去，退出后写回平衡原值。
+#[cfg(test)]
 const GUID_SLEEP_SUBGROUP: Guid = Guid {
     data1: 0x238c_9fa8, data2: 0x0aad, data3: 0x41ed,
     data4: [0x83, 0xf4, 0x97, 0xbe, 0x24, 0x2c, 0x8f, 0x20],
 };
-const GUID_PROCESSOR_SUBGROUP: Guid = Guid {
-    data1: 0x5453_3251, data2: 0x82be, data3: 0x4824,
-    data4: [0x96, 0xc1, 0x47, 0xb6, 0x0b, 0x74, 0x0d, 0x00],
-};
+#[cfg(test)]
 const GUID_DISK_SUBGROUP: Guid = Guid {
     data1: 0x0012_ee47, data2: 0x9041, data3: 0x4b5d,
     data4: [0x9b, 0x77, 0x53, 0x5f, 0xba, 0x8b, 0x14, 0x42],
 };
+#[cfg(test)]
 const GUID_BATTERY_SUBGROUP: Guid = Guid {
     data1: 0x2a73_7441, data2: 0x1930, data3: 0x4402,
     data4: [0x8d, 0x77, 0xb2, 0xbe, 0xbb, 0xa3, 0x08, 0xa3],
 };
+#[cfg(test)]
 const GUID_PCIEXPRESS_SUBGROUP: Guid = Guid {
     data1: 0x501a_4d13, data2: 0x42af, data3: 0x4429,
     data4: [0x9f, 0xd1, 0xa8, 0x21, 0x8c, 0x26, 0x8e, 0x20],
 };
+#[cfg(test)]
 const GUID_BUTTONS_SUBGROUP: Guid = Guid {
     data1: 0x4f97_1e89, data2: 0xeebd, data3: 0x4455,
     data4: [0xa8, 0xde, 0x9e, 0x59, 0x04, 0x0e, 0x73, 0x47],
 };
-
-/// 需要跨方案保留的子设置子系统白名单（名称仅用于日志）
-const COPY_SUBGROUPS: &[(Guid, &str)] = &[
+/// 测试用只读子系统白名单（用于逐项对比写入前后是否被误改）
+#[cfg(test)]
+const TEST_SUBGROUPS: &[(Guid, &str)] = &[
     (GUID_VIDEO_SUBGROUP, "显示/视频"),
     (GUID_SLEEP_SUBGROUP, "睡眠"),
     (GUID_PROCESSOR_SUBGROUP, "处理器"),
@@ -350,7 +350,7 @@ const COPY_SUBGROUPS: &[(Guid, &str)] = &[
     (GUID_PCIEXPRESS_SUBGROUP, "PCIe"),
     (GUID_BUTTONS_SUBGROUP, "电源按钮/机盖"),
 ];
-
+#[cfg(test)]
 const ACCESS_INDIVIDUAL_SETTING: u32 = 18;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -361,17 +361,30 @@ struct SchemePref {
     dc: Option<u32>,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn subgroup_name(subgroup: &Guid) -> &'static str {
-    COPY_SUBGROUPS
+    TEST_SUBGROUPS
         .iter()
         .find(|(g, _)| g == subgroup)
         .map(|(_, n)| *n)
         .unwrap_or("其它")
 }
 
-/// 枚举某个方案下指定子系统的全部设置 GUID（或子系统 GUID）
+/// 测试专用：枚举方案下指定子系统的全部设置 GUID（只读，不用于任何控制写入）
+#[cfg(test)]
 fn enum_guids(scheme: &Guid, subgroup: Option<&Guid>, access: u32) -> Vec<Guid> {
+    #[link(name = "powrprof")]
+    extern "system" {
+        fn PowerEnumerate(
+            root_key: *mut c_void,
+            scheme: *const Guid,
+            subgroup: *const Guid,
+            access: u32,
+            index: u32,
+            buffer: *mut u8,
+            size: *mut u32,
+        ) -> u32;
+    }
     let mut out = Vec::new();
     let mut index = 0u32;
     loop {
@@ -419,10 +432,11 @@ fn read_setting_pref(scheme: &Guid, subgroup: &Guid, setting: &Guid) -> SchemePr
     }
 }
 
-/// 读取一个方案下白名单子系统的所有可读 AC/DC 子设置
+/// 测试专用：读取一个方案下白名单子系统的所有可读 AC/DC 子设置（只读对比）
+#[cfg(test)]
 fn read_scheme_prefs(scheme: &Guid) -> Vec<SchemePref> {
     let mut prefs = Vec::new();
-    for (subgroup, _) in COPY_SUBGROUPS {
+    for (subgroup, _) in TEST_SUBGROUPS {
         for setting in enum_guids(scheme, Some(subgroup), ACCESS_INDIVIDUAL_SETTING) {
             let p = read_setting_pref(scheme, subgroup, &setting);
             if p.ac.is_some() || p.dc.is_some() {
@@ -461,30 +475,221 @@ fn write_scheme_prefs(scheme: &Guid, prefs: &[SchemePref]) -> usize {
     written
 }
 
-/// 统计一组子设置里各子系统的项数，用于日志摘要
-fn subgroup_breakdown(prefs: &[SchemePref]) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    for (subgroup, name) in COPY_SUBGROUPS {
-        let n = prefs.iter().filter(|p| p.subgroup == *subgroup).count();
-        if n > 0 {
-            parts.push(format!("{} {}", name, n));
-        }
-    }
-    parts.join(" / ")
+/// 软件功耗目标可写的处理器子设置：最小/最大状态、最小/最大核心数、睿频模式
+const CPU_CAP_SETTINGS: [Guid; 5] = [
+    GUID_PROCTHROTTLEMIN,
+    GUID_PROCTHROTTLEMAX,
+    GUID_CPMINCORES,
+    GUID_CPMAXCORES,
+    GUID_PERFBOOSTMODE,
+];
+
+/// 读取当前方案里上述 5 项处理器设置的原始 AC/DC 值（不支持的项跳过），用于目标解除/退出时恢复
+fn read_cpu_cap_backup(scheme: &Guid) -> Vec<SchemePref> {
+    CPU_CAP_SETTINGS
+        .iter()
+        .map(|setting| read_setting_pref(scheme, &GUID_PROCESSOR_SUBGROUP, setting))
+        .filter(|p| p.ac.is_some() || p.dc.is_some())
+        .collect()
 }
 
-/// 只读取显示子系统里的亮度/关屏项（界面提示与冒烟断言用）
+/// 根据备份的原始项构造限制档目标值（只写原方案中原本存在的 AC/DC 通道）
+fn build_cpu_cap_target(original: &[SchemePref], profile: &CpuCapProfile) -> Vec<SchemePref> {
+    original
+        .iter()
+        .filter_map(|p| {
+            let value = if p.setting == GUID_PROCTHROTTLEMIN {
+                5u32
+            } else if p.setting == GUID_PROCTHROTTLEMAX {
+                profile.max_pct as u32
+            } else if p.setting == GUID_CPMINCORES || p.setting == GUID_CPMAXCORES {
+                profile.cores_pct as u32
+            } else if p.setting == GUID_PERFBOOSTMODE {
+                profile.boost_mode as u32
+            } else {
+                return None;
+            };
+            let mut q = *p;
+            q.ac = p.ac.map(|_| value);
+            q.dc = p.dc.map(|_| value);
+            Some(q)
+        })
+        .collect()
+}
+
+// ---------------- 处理器限制档备份持久化（异常退出恢复用） ----------------
+// 仅备份/恢复处理器子组的 5 项设置和所属方案 GUID，不涉及显示、睡眠、硬盘、电池、PCIe、按钮等任何设置。
+fn cpu_setting_label(g: &Guid) -> &'static str {
+    if *g == GUID_PROCTHROTTLEMIN {
+        "最小处理器状态"
+    } else if *g == GUID_PROCTHROTTLEMAX {
+        "最大处理器状态"
+    } else if *g == GUID_CPMINCORES {
+        "最少核心数"
+    } else if *g == GUID_CPMAXCORES {
+        "最多核心数"
+    } else if *g == GUID_PERFBOOSTMODE {
+        "睿频模式"
+    } else {
+        "处理器设置"
+    }
+}
+
+fn guid_to_text(g: &Guid) -> String {
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        g.data1,
+        g.data2,
+        g.data3,
+        g.data4[0],
+        g.data4[1],
+        g.data4[2],
+        g.data4[3],
+        g.data4[4],
+        g.data4[5],
+        g.data4[6],
+        g.data4[7]
+    )
+}
+
+/// 兼容 GUID 最后一段 12 位十六进制（6 字节）
+fn parse_guid_text(s: &str) -> Option<Guid> {
+    let parts: Vec<&str> = s.trim().split('-').collect();
+    if parts.len() != 5 || parts[4].len() != 12 {
+        return None;
+    }
+    let data1 = u32::from_str_radix(parts[0], 16).ok()?;
+    let data2 = u16::from_str_radix(parts[1], 16).ok()?;
+    let data3 = u16::from_str_radix(parts[2], 16).ok()?;
+    let d4_1 = u16::from_str_radix(parts[3], 16).ok()?;
+    let tail = u64::from_str_radix(parts[4], 16).ok()?;
+    let bytes = tail.to_be_bytes();
+    Some(Guid {
+        data1,
+        data2,
+        data3,
+        data4: [
+            (d4_1 >> 8) as u8,
+            (d4_1 & 0xff) as u8,
+            bytes[2],
+            bytes[3],
+            bytes[4],
+            bytes[5],
+            bytes[6],
+            bytes[7],
+        ],
+    })
+}
+
+fn cpu_backup_path(data_dir: &Path) -> std::path::PathBuf {
+    data_dir.join("cpu_cap_backup.json")
+}
+
+fn save_cpu_cap_backup(data_dir: &Path, scheme: &Guid, prefs: &[SchemePref]) -> anyhow::Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    let arr: Vec<serde_json::Value> = prefs
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "setting": guid_to_text(&p.setting),
+                "ac": p.ac,
+                "dc": p.dc,
+            })
+        })
+        .collect();
+    let body = serde_json::json!({
+        "scheme": guid_to_text(scheme),
+        "prefs": arr,
+    });
+    let path = cpu_backup_path(data_dir);
+    let tmp = data_dir.join("cpu_cap_backup.json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(&body)?)?;
+    if path.exists() {
+        let _ = std::fs::remove_file(&path);
+    }
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn load_cpu_cap_backup(data_dir: &Path) -> Option<(Guid, Vec<SchemePref>)> {
+    let txt = std::fs::read_to_string(cpu_backup_path(data_dir)).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&txt).ok()?;
+    let scheme = parse_guid_text(v.get("scheme")?.as_str()?)?;
+    let mut prefs = Vec::new();
+    for item in v.get("prefs")?.as_array()? {
+        let sg = parse_guid_text(item.get("setting")?.as_str()?)?;
+        // 只接受已知的处理器 5 项，防止损坏文件写入其它设置
+        if !CPU_CAP_SETTINGS.iter().any(|g| *g == sg) {
+            continue;
+        }
+        let ac = item.get("ac").and_then(|x| x.as_u64()).map(|x| x as u32);
+        let dc = item.get("dc").and_then(|x| x.as_u64()).map(|x| x as u32);
+        if ac.is_some() || dc.is_some() {
+            prefs.push(SchemePref { subgroup: GUID_PROCESSOR_SUBGROUP, setting: sg, ac, dc });
+        }
+    }
+    if prefs.is_empty() {
+        return None;
+    }
+    Some((scheme, prefs))
+}
+
+fn cpu_prefs_match(scheme: &Guid, prefs: &[SchemePref]) -> bool {
+    prefs.iter().all(|p| {
+        let cur = read_setting_pref(scheme, &p.subgroup, &p.setting);
+        cur.ac == p.ac && cur.dc == p.dc
+    })
+}
+
+fn write_and_verify_cpu_prefs(scheme: &Guid, prefs: &[SchemePref]) -> (usize, bool) {
+    let mut written = write_scheme_prefs(scheme, prefs);
+    if written < prefs.len() || !cpu_prefs_match(scheme, prefs) {
+        // Windows 偶尔在写入后立即读回时仍返回旧值，重写一次再逐项回读校验
+        written = write_scheme_prefs(scheme, prefs);
+    }
+    let ok = written >= prefs.len() && cpu_prefs_match(scheme, prefs);
+    (written, ok)
+}
+
+/// 写入处理器 5 项 → 重新激活“同一个”当前电源方案让策略立即生效 → 逐项回读校验；若激活过程重算了隐藏项则重写并再次校验。
+/// 只激活当前方案自身（不切换到平衡/其它方案、不设置叠加层、不写显示/睡眠/硬盘/电池/PCIe/按钮等任何子设置）。
+fn apply_cpu_prefs_and_verify(scheme: &Guid, prefs: &[SchemePref]) -> (usize, bool) {
+    let mut last = (0usize, false);
+    for _attempt in 0..2 {
+        let (written, _) = write_and_verify_cpu_prefs(scheme, prefs);
+        let st = unsafe { PowerSetActiveScheme(std::ptr::null_mut(), scheme) };
+        if st != 0 {
+            return (written, false);
+        }
+        let ok = written >= prefs.len() && cpu_prefs_match(scheme, prefs);
+        last = (written, ok);
+        if ok {
+            return last;
+        }
+    }
+    last
+}
+
+fn cpu_prefs_summary(scheme: &Guid, prefs: &[SchemePref]) -> String {
+    let mut parts = Vec::new();
+    for p in prefs {
+        let cur = read_setting_pref(scheme, &p.subgroup, &p.setting);
+        let fmt = |v: Option<u32>| v.map(|x| format!("{x}%")).unwrap_or_else(|| "N/A".into());
+        parts.push(format!(
+            "{} AC {} / DC {}",
+            cpu_setting_label(&p.setting),
+            fmt(cur.ac),
+            fmt(cur.dc)
+        ));
+    }
+    parts.join("、")
+}
+
+/// 只读取显示子系统里的亮度/关屏项（真机冒烟断言用，不参与任何写入）
 #[cfg(test)]
 fn read_display_pref(scheme: &Guid, setting: &Guid) -> SchemePref {
     read_setting_pref(scheme, &GUID_VIDEO_SUBGROUP, setting)
 }
-/// “卓越性能”内置模板（系统切走后可能删除其副本，用于恢复时重建）
-const GUID_ULTIMATE_TEMPLATE: Guid = Guid {
-    data1: 0xe9a4_2b02,
-    data2: 0xd5df,
-    data3: 0x448d,
-    data4: [0xaa, 0x00, 0x03, 0xf1, 0x47, 0x49, 0xeb, 0x61],
-};
 
 unsafe fn get_active_scheme() -> Option<Guid> {
     let mut p: *mut Guid = std::ptr::null_mut();
@@ -502,35 +707,21 @@ const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const PROCESS_POWER_THROTTLING_CLASS: i32 = 4;
 const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
 
-/// 只用于调试日志的可读标签（不参与任何控制逻辑）。
-#[allow(dead_code)]
+/// 只用于日志的可读标签（不参与任何控制逻辑）。
 fn guid_name(g: &Guid) -> &'static str {
     const HIGH_PERF: Guid = Guid { data1: 0x8c5e_7fda, data2: 0xe8bf, data3: 0x4a96, data4: [0x9a, 0x85, 0xa6, 0xe2, 0x3a, 0x8c, 0x63, 0x5c] };
     const POWER_SAVER: Guid = Guid { data1: 0xa184_1308, data2: 0x3541, data3: 0x4fab, data4: [0xbc, 0x81, 0xf7, 0x15, 0x56, 0xf2, 0x0b, 0x4a] };
-    const ULTIMATE_PERF: Guid = Guid { data1: 0x761e_bef3, data2: 0x3f24, data3: 0x4f26, data4: [0x90, 0x2d, 0xc2, 0x1c, 0x74, 0x86, 0x90, 0x2e] };
     const ULTIMATE_PERF_TEMPLATE: Guid = Guid { data1: 0xe9a4_2b02, data2: 0xd5df, data3: 0x448d, data4: [0xaa, 0x00, 0x03, 0xf1, 0x47, 0x49, 0xeb, 0x61] };
-    if *g == GUID_BEST_POWER_EFFICIENCY {
-        "best-power-efficiency"
-    } else if *g == GUID_BEST_PERFORMANCE {
-        "best-performance"
-    } else if *g == SCHEME_BALANCED {
-        "balanced"
+    if *g == SCHEME_BALANCED {
+        "平衡"
     } else if *g == HIGH_PERF {
-        "high-performance"
+        "高性能"
     } else if *g == POWER_SAVER {
-        "power-saver"
-    } else if *g == ULTIMATE_PERF || *g == ULTIMATE_PERF_TEMPLATE {
-        "ultimate-performance"
+        "节能"
+    } else if *g == ULTIMATE_PERF_TEMPLATE {
+        "卓越性能模板"
     } else {
-        "custom/other"
-    }
-}
-
-fn overlay_guid(name: &str) -> Guid {
-    match name {
-        "best-power-efficiency" => GUID_BEST_POWER_EFFICIENCY,
-        "best-performance" => GUID_BEST_PERFORMANCE,
-        _ => GUID_BALANCED,
+        "当前电源方案"
     }
 }
 
@@ -592,16 +783,15 @@ pub struct WindowsBackend {
     idx_thermal: usize,
     npu_present: bool,
     prev_cpu: Option<(u64, u64, u64)>, // idle, kernel, user
-    applied_overlay: Option<String>,
-    original_overlay: Option<Guid>,
-    original_scheme: Option<Guid>,
-    scheme_overridden: bool,
-    /// 临时切到“平衡”前保存的平衡方案原始子设置（显示/睡眠/处理器/硬盘/电池/PCIe/按钮），restore 时写回
-    saved_balanced_prefs: Option<Vec<SchemePref>>,
-    /// 临时切到“平衡”前读到的原方案子设置：切回原方案后写回，防止 Windows 切回时重算隐藏处理器项丢失用户设置
-    saved_orig_prefs: Option<Vec<SchemePref>>,
-    /// 待引擎写入 JSONL 的事件（子设置复制 / 恢复等）
+    /// 配置/日志目录：用于持久化处理器限制档原值备份，异常退出后下次启动自动恢复
+    data_dir: std::path::PathBuf,
+    /// 待引擎写入 JSONL 的事件（处理器限制档写入/恢复/异常残留恢复等）
     events: Vec<String>,
+    /// 处理器限制档是否已写入，以及当时写入的方案与原值备份（仅处理器子组 5 项）
+    cpu_cap_engaged: bool,
+    cpu_cap_profile: Option<CpuCapProfile>,
+    cpu_cap_scheme: Option<Guid>,
+    cpu_cap_backup: Option<Vec<SchemePref>>,
     throttled: HashSet<u32>,
     last_active_pids: Vec<u32>,
     last_sample_ts: u64,
@@ -609,7 +799,7 @@ pub struct WindowsBackend {
 }
 
 impl WindowsBackend {
-    pub fn new() -> Self {
+    pub fn new(data_dir: &Path) -> Self {
         let mut notes = Vec::new();
         let npu_present = RegKey::predef(HKEY_LOCAL_MACHINE)
             .open_subkey(r"SYSTEM\CurrentControlSet\Control\Class\{f01a9d53-3ff6-48d2-9f97-c8a7004be10c}")
@@ -627,37 +817,62 @@ impl WindowsBackend {
             notes.push("PDH 初始化失败，真实后端无法采样".into());
         }
 
-        let mut original_overlay = None;
-        let original_scheme;
-        unsafe {
-            let mut g = GUID_BALANCED;
-            if PowerGetEffectiveOverlayScheme(&mut g) == 0 {
-                original_overlay = Some(g);
-            }
-            original_scheme = get_active_scheme();
-        }
-
-        Self {
+        let mut b = Self {
             pdh,
             idx_gpu,
             idx_energy,
             idx_thermal,
             npu_present,
             prev_cpu: None,
-            applied_overlay: None,
-            original_overlay,
-            original_scheme,
-            scheme_overridden: false,
-            saved_balanced_prefs: None,
-            saved_orig_prefs: None,
+            data_dir: data_dir.to_path_buf(),
             events: Vec::new(),
+            cpu_cap_engaged: false,
+            cpu_cap_profile: None,
+            cpu_cap_scheme: None,
+            cpu_cap_backup: None,
             throttled: HashSet::new(),
             last_active_pids: Vec::new(),
             last_sample_ts: 0,
             notes,
-        }
+        };
+        // 上次被强杀/崩溃时留下的处理器限制档：按落盘备份自动恢复原值（不改动其它电源设置）
+        b.recover_stale_cpu_cap();
+        b
     }
 
+    /// 启动时检查上次异常退出遗留的处理器限制档备份；存在则把原值写回原方案并回读校验。
+    fn recover_stale_cpu_cap(&mut self) {
+        let path = cpu_backup_path(&self.data_dir);
+        if !path.exists() {
+            return;
+        }
+        match load_cpu_cap_backup(&self.data_dir) {
+            Some((scheme, prefs)) => {
+                let (written, ok) = apply_cpu_prefs_and_verify(&scheme, &prefs);
+                let _ = std::fs::remove_file(&path);
+                if ok {
+                    self.push_event(format!(
+                        "检测到上次异常退出残留的处理器限制档：已恢复方案「{}」的处理器设置（写回 {}/{} 项：{}）",
+                        guid_name(&scheme),
+                        written,
+                        prefs.len(),
+                        cpu_prefs_summary(&scheme, &prefs)
+                    ));
+                } else {
+                    self.push_event(format!(
+                        "检测到上次异常退出残留的处理器限制档，但恢复校验未通过（写回 {}/{} 项）；请检查电源方案「{}」的处理器设置",
+                        written,
+                        prefs.len(),
+                        guid_name(&scheme)
+                    ));
+                }
+            }
+            None => {
+                let _ = std::fs::remove_file(&path);
+                self.push_event("处理器限制档残留备份文件无法解析，已忽略并删除".to_string());
+            }
+        }
+    }
     fn cpu_util(&mut self) -> f32 {
         unsafe {
             let (mut i, mut k, mut u) = (FileTime::default(), FileTime::default(), FileTime::default());
@@ -715,6 +930,124 @@ impl WindowsBackend {
         let mut v: Vec<u32> = self.throttled.iter().copied().collect();
         v.sort_unstable();
         v
+    }
+
+    /// 直接在“当前活动电源方案”的处理器子组写入限制档（最小/最大处理器状态、核心数上限、睿频模式），
+    /// 并逐项回读校验；不切换基础电源方案、不设置叠加层、不修改亮度/息屏/睡眠/硬盘/电池/PCIe/按钮等任何设置。
+    /// 原值备份在写入前落盘到 data_dir，进程被强杀/崩溃后下次启动可自动恢复。
+    fn apply_cpu_cap(&mut self, profile: CpuCapProfile, reason: &str) -> anyhow::Result<()> {
+        let mut cur = unsafe { get_active_scheme() }
+            .ok_or_else(|| anyhow::anyhow!("读取当前电源方案失败，无法写入处理器限制档"))?;
+        if self.cpu_cap_engaged && self.cpu_cap_scheme != Some(cur) {
+            self.release_cpu_cap("用户切换了电源方案");
+            cur = unsafe { get_active_scheme() }
+                .ok_or_else(|| anyhow::anyhow!("切换电源方案后读取当前方案失败"))?;
+        }
+        if self.cpu_cap_engaged
+            && self.cpu_cap_scheme == Some(cur)
+            && self.cpu_cap_profile == Some(profile)
+        {
+            return Ok(());
+        }
+        let reuse_backup = self.cpu_cap_engaged && self.cpu_cap_scheme == Some(cur);
+        let original = if reuse_backup {
+            self.cpu_cap_backup.clone().unwrap_or_else(|| read_cpu_cap_backup(&cur))
+        } else {
+            read_cpu_cap_backup(&cur)
+        };
+        let target = build_cpu_cap_target(&original, &profile);
+        if target.len() < 2 {
+            return Err(anyhow::anyhow!("处理器限制档可写设置不足（仅 {} 项）", target.len()));
+        }
+        // 先落盘原值备份：之后任何一步失败或进程被强杀，都不会丢失原值（备份失败则不写入限制档）
+        if let Err(e) = save_cpu_cap_backup(&self.data_dir, &cur, &original) {
+            return Err(anyhow::anyhow!("处理器限制档原值备份落盘失败，未修改电源设置：{e}"));
+        }
+        // 写入后在当前方案上重新激活同一方案使策略立即生效（不切换基础方案/不改任何显示或睡眠设置），并逐项回读校验
+        let (written, ok) = apply_cpu_prefs_and_verify(&cur, &target);
+        if !ok {
+            // 回读校验不通过：立即尝试写回原值并回报真实失败原因，不再把“API 返回成功”当成生效
+            let (_, rollback_ok) = apply_cpu_prefs_and_verify(&cur, &original);
+            let _ = std::fs::remove_file(cpu_backup_path(&self.data_dir));
+            if rollback_ok {
+                self.cpu_cap_engaged = false;
+                self.cpu_cap_profile = None;
+                self.cpu_cap_scheme = None;
+                self.cpu_cap_backup = None;
+            }
+            return Err(anyhow::anyhow!(
+                "处理器限制档写入后回读校验失败（{}；成功写入 {}/{} 项，原值回滚{}）；实际回读：{}",
+                profile.label(),
+                written,
+                target.len(),
+                if rollback_ok { "成功" } else { "失败" },
+                cpu_prefs_summary(&cur, &target)
+            ));
+        }
+        self.cpu_cap_engaged = true;
+        self.cpu_cap_profile = Some(profile);
+        self.cpu_cap_scheme = Some(cur);
+        self.cpu_cap_backup = Some(original.clone());
+        self.push_event(format!(
+            "{}：已在当前方案「{}」写入处理器限制档（{}，最小处理器状态 5%）；写入后逐项回读校验通过：{}；不改 NPU 硬限幅，不切换电源方案、不改动亮度/息屏/睡眠等其它设置；解除或退出时恢复原值",
+            reason,
+            guid_name(&cur),
+            profile.label(),
+            cpu_prefs_summary(&cur, &target)
+        ));
+        Ok(())
+    }
+
+    /// 解除处理器限制档：仅把备份的处理器子组 5 项原值写回原方案并回读校验，删除落盘备份；不切换/激活其它方案。
+    fn release_cpu_cap(&mut self, reason: &str) {
+        if !self.cpu_cap_engaged {
+            return;
+        }
+        let scheme = self.cpu_cap_scheme;
+        let backup = self.cpu_cap_backup.take();
+        if let (Some(scheme), Some(backup)) = (scheme, backup) {
+            let (written, ok) = apply_cpu_prefs_and_verify(&scheme, &backup);
+            let _ = std::fs::remove_file(cpu_backup_path(&self.data_dir));
+            if ok {
+                self.push_event(format!(
+                    "{}：已恢复方案「{}」的处理器设置（写回 {}/{} 项并逐项回读一致：{}）",
+                    reason,
+                    guid_name(&scheme),
+                    written,
+                    backup.len(),
+                    cpu_prefs_summary(&scheme, &backup)
+                ));
+            } else {
+                self.push_event(format!(
+                    "{}：恢复方案「{}」的处理器设置校验未通过（写回 {}/{} 项，实际回读：{}）；已保留备份文件以便下次启动重试",
+                    reason,
+                    guid_name(&scheme),
+                    written,
+                    backup.len(),
+                    cpu_prefs_summary(&scheme, &backup)
+                ));
+                // 恢复未成功：把备份文件保留下来，下次启动自动重试
+                let _ = save_cpu_cap_backup(&self.data_dir, &scheme, &backup);
+            }
+        }
+        self.cpu_cap_engaged = false;
+        self.cpu_cap_profile = None;
+        self.cpu_cap_scheme = None;
+    }
+    fn apply_ecoqos(&mut self, enabled: bool) {
+        let active_pids: Vec<u32> = self.last_active_pids.clone();
+        if enabled {
+            for pid in active_pids {
+                if !self.throttled.contains(&pid) {
+                    let _ = self.set_ecoqos(pid, true);
+                }
+            }
+        } else {
+            let pids: Vec<u32> = self.throttled.iter().copied().collect();
+            for pid in pids {
+                let _ = self.set_ecoqos(pid, false);
+            }
+        }
     }
 
     fn push_event(&mut self, msg: impl Into<String>) {
@@ -865,8 +1198,11 @@ impl Backend for WindowsBackend {
         if temp_c.is_some() {
             notes.push("温度为 Windows 热区计数器读数，并非 NPU 专用温度".into());
         }
-        if self.scheme_overridden {
-            notes.push("为使功耗档位生效，已临时把基础电源方案切到“平衡”承载叠加层（已复制当前方案的亮度/关屏/睡眠/硬盘/电池/PCIe/按钮与处理器等子设置）；退出后自动恢复原方案并写回平衡方案原值".into());
+        if let Some(profile) = self.cpu_cap_profile {
+            notes.push(format!(
+                "已启用处理器限制档（{}，最小 5%）：仅在当前电源方案上直接限频/限核/关睿频，不切换方案、不改动亮度/息屏/睡眠等设置；解除、切换档位或退出后自动恢复原值",
+                profile.label(),
+            ));
         }
 
         Ok(Sample {
@@ -893,182 +1229,37 @@ impl Backend for WindowsBackend {
 
     fn apply(&mut self, action: &Action) -> anyhow::Result<()> {
         let mut errs: Vec<String> = Vec::new();
-
-        // 旋钮 1：Windows 电源模式叠加层（节能 / 平衡 / 性能）
-        // 叠加层只在“平衡”基础方案下生效：若当前是卓越性能/高性能/节能，临时切到平衡承载叠加层，restore() 切回原方案
-        let guid = overlay_guid(&action.overlay);
-        let mut scheme_ok = true;
-        let current_scheme = unsafe { get_active_scheme() };
-        match current_scheme {
-            Some(cur) if cur != SCHEME_BALANCED => {
-                // 切换基础方案会连带使用目标方案自己的显示/睡眠/处理器等全部子设置：
-                // 先把用户当前方案的白名单子设置（用户感知 + 处理器）复制到“平衡”方案，
-                // 并暂存平衡方案原值，退出时写回并记录日志。
-                let user_prefs = read_scheme_prefs(&cur);
-                let balanced_prefs = read_scheme_prefs(&SCHEME_BALANCED);
-                let copied = write_scheme_prefs(&SCHEME_BALANCED, &user_prefs);
-                let st = unsafe { PowerSetActiveScheme(std::ptr::null_mut(), &SCHEME_BALANCED) };
-                if st == 0 {
-                    self.scheme_overridden = true;
-                    self.saved_balanced_prefs = Some(balanced_prefs);
-                    self.saved_orig_prefs = Some(user_prefs.clone());
-                    // Windows 在激活平衡方案时会对少数隐藏处理器性能项（核心驻留/调度策略等）
-                    // 重算回平衡默认值。切换后立即读回比对，仅重写不一致项（此时平衡已是活动方案，
-                    // 写入可持久生效；不改显示项，亮度不会闪烁），并再读回确认。
-                    let mut retry: Vec<SchemePref> = Vec::new();
-                    let after_activate = read_scheme_prefs(&SCHEME_BALANCED);
-                    for p in &user_prefs {
-                        match after_activate.iter().find(|q| q.subgroup == p.subgroup && q.setting == p.setting) {
-                            Some(q) if q.ac == p.ac && q.dc == p.dc => {}
-                            _ => retry.push(*p),
-                        }
-                    }
-                    if !retry.is_empty() {
-                        write_scheme_prefs(&SCHEME_BALANCED, &retry);
-                    }
-                    let retry_note = if retry.is_empty() {
-                        String::new()
-                    } else {
-                        format!("；激活后对 {} 项被系统重算的处理器设置已重写", retry.len())
-                    };
-                    self.push_event(format!(
-                        "电源子设置保护：已把原方案 {} 的子设置复制到“平衡”（复制 {} 项：{}），亮度/关屏/睡眠/处理器等行为保持一致{}；叠加层生效时 Windows 可能动态接管个别隐藏处理器性能项；退出时写回平衡原值",
-                        guid_name(&cur),
-                        copied,
-                        subgroup_breakdown(&user_prefs),
-                        retry_note
-                    ));
-                } else {
-                    // 切换失败：把刚改写的平衡方案子设置恢复原样
-                    if !balanced_prefs.is_empty() {
-                        write_scheme_prefs(&SCHEME_BALANCED, &balanced_prefs);
-                    }
-                    scheme_ok = false;
-                    self.push_event(format!(
-                        "切换到平衡基础电源方案失败 (status=0x{st:08X})，已回滚平衡方案子设置"
-                    ));
-                    errs.push(format!("切换到平衡基础电源方案失败 (status=0x{st:08X})"));
-                }
-            }
-            Some(_) => {}
-            None => {
-                scheme_ok = false;
-                errs.push("读取当前电源方案失败".into());
-            }
-        }
-        if scheme_ok {
-            let st = unsafe { PowerSetActiveOverlayScheme(&guid) };
-            if st == 0 {
-                self.applied_overlay = Some(action.overlay.clone());
+        // 只控处理器：软件功耗目标的限制档优先，其次为 1–5 档自身的处理器限制档（5 档 = None 恢复原值）。
+        // 不切基础电源方案、不设置电源模式叠加层、不读写显示/睡眠/硬盘/电池/PCIe/按钮等任何子设置。
+        let cap = action.cpu_cap.or(action.level_cap);
+        if let Some(profile) = cap {
+            let reason = if action.cpu_cap.is_some() {
+                "软件功耗目标".to_string()
             } else {
-                errs.push(format!("设置 Windows 电源模式叠加层失败 (status=0x{st:08X})"));
-            }
-        }
-
-        // 旋钮 2：对 NPU 活跃进程施加/解除 EcoQoS 效率模式
-        let active_pids: Vec<u32> = self.last_active_pids.clone();
-        if action.ecoqos {
-            for pid in active_pids {
-                if !self.throttled.contains(&pid) {
-                    let _ = self.set_ecoqos(pid, true);
-                }
+                format!("{} 档", action.level)
+            };
+            if let Err(e) = self.apply_cpu_cap(profile, &reason) {
+                errs.push(e.to_string());
             }
         } else {
-            let pids: Vec<u32> = self.throttled.iter().copied().collect();
-            for pid in pids {
-                let _ = self.set_ecoqos(pid, false);
-            }
+            self.release_cpu_cap("恢复处理器默认限制");
         }
-
+        self.apply_ecoqos(action.ecoqos);
         if errs.is_empty() {
             Ok(())
         } else {
             Err(anyhow::anyhow!(errs.join("; ")))
         }
     }
-
     fn restore(&mut self) {
-        // 1) 先恢复原始叠加层（此时可能正处于“平衡”基础方案）
-        if let Some(orig) = self.original_overlay {
-            unsafe {
-                PowerSetActiveOverlayScheme(&orig);
-            }
-        } else if self.applied_overlay.is_some() {
-            let g = GUID_BALANCED;
-            unsafe {
-                PowerSetActiveOverlayScheme(&g);
-            }
-        }
-        self.applied_overlay = None;
-
-        // 2) 若曾临时切到平衡方案，恢复用户原来的基础电源方案
-        if self.scheme_overridden {
-            if let Some(orig) = self.original_scheme {
-                if orig != SCHEME_BALANCED {
-                    let mut st = unsafe { PowerSetActiveScheme(std::ptr::null_mut(), &orig) };
-                    if st != 0 {
-                        // 原方案可能已被系统移除（例如“卓越性能”的内置模板副本）：尝试重建并激活
-                        let mut newp: *mut Guid = std::ptr::null_mut();
-                        let mut rc = unsafe { PowerDuplicateScheme(std::ptr::null_mut(), &orig, &mut newp) };
-                        if rc != 0 || newp.is_null() {
-                            newp = std::ptr::null_mut();
-                            rc = unsafe {
-                                PowerDuplicateScheme(std::ptr::null_mut(), &GUID_ULTIMATE_TEMPLATE, &mut newp)
-                            };
-                        }
-                        if rc == 0 && !newp.is_null() {
-                            let g = unsafe { *newp };
-                            unsafe { LocalFree(newp as *mut c_void) };
-                            st = unsafe { PowerSetActiveScheme(std::ptr::null_mut(), &g) };
-                        }
-                        if st != 0 {
-                            // 最后兜底：至少回到平衡方案
-                            unsafe { PowerSetActiveScheme(std::ptr::null_mut(), &SCHEME_BALANCED) };
-                        }
-                    }
-                }
-            }
-            self.scheme_overridden = false;
-        }
-
-        // 2.5) Windows 切回原方案时可能重算部分隐藏处理器项；把切换前读到的原方案子设置写回，
-        //      确保用户原方案逐项保持原值（即使原方案在切换期间被系统删除并重建为同一/新 GUID）。
-        if let Some(saved_orig) = self.saved_orig_prefs.take() {
-            if let Some(restored_scheme) = unsafe { get_active_scheme() } {
-                if restored_scheme != SCHEME_BALANCED && !saved_orig.is_empty() {
-                    let restored = write_scheme_prefs(&restored_scheme, &saved_orig);
-                    self.push_event(format!(
-                        "已恢复原方案 {} 的子设置：写回 {}/{} 项（{}）",
-                        guid_name(&restored_scheme),
-                        restored,
-                        saved_orig.len(),
-                        subgroup_breakdown(&saved_orig)
-                    ));
-                }
-            }
-        }
-
-        // 3) 已切回原方案后，把“平衡”方案自己的原始子设置（显示/睡眠/处理器等）写回；
-        //    此时平衡方案非活动方案，写回不会造成亮度跳变。
-        if let Some(saved) = self.saved_balanced_prefs.take() {
-            if !saved.is_empty() {
-                let restored = write_scheme_prefs(&SCHEME_BALANCED, &saved);
-                self.push_event(format!(
-                    "已恢复“平衡”电源方案的原始子设置：写回 {}/{} 项（{}）",
-                    restored,
-                    saved.len(),
-                    subgroup_breakdown(&saved)
-                ));
-            }
-        }
-
+        // 只恢复处理器限制档原值与进程 EcoQoS；不切电源方案、不写叠加层、不触碰亮度/息屏/睡眠等设置
+        self.release_cpu_cap("应用退出恢复");
         let pids: Vec<u32> = self.throttled.iter().copied().collect();
         for pid in pids {
             let _ = self.set_ecoqos(pid, false);
         }
         self.throttled.clear();
     }
-
     fn drain_events(&mut self) -> Vec<String> {
         std::mem::take(&mut self.events)
     }
@@ -1174,10 +1365,13 @@ mod real_tests {
     use super::*;
     use std::time::Duration;
 
+    const GUID_STANDBYIDLE_TEST: Guid = Guid { data1: 0x29f6_c1db, data2: 0x86da, data3: 0x48c5, data4: [0x9f, 0xdb, 0xf2, 0xb6, 0x7b, 0x1f, 0x44, 0xda] };
     #[test]
-    #[ignore = "真机冒烟：读写 Windows 电源叠加层并恢复"]
+    #[ignore = "真机冒烟：只写当前电源方案处理器设置并恢复，验证不改方案/亮度/息屏/睡眠"]
     fn real_backend_smoke() {
-        let mut b = WindowsBackend::new();
+        let dir = std::env::temp_dir().join(format!("nputune_real_smoke_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut b = WindowsBackend::new(&dir);
         let s1 = b.sample().expect("sample1");
         std::thread::sleep(Duration::from_millis(900));
         let s2 = b.sample().expect("sample2");
@@ -1191,28 +1385,13 @@ mod real_tests {
         assert!(pkg > 1.0, "CPU 封装功耗应大于 1W（空载也应有数瓦），实际 {pkg}");
         assert!(cores <= pkg + 1.0, "核心功耗不应明显超过封装总功耗: cores={cores} pkg={pkg}");
 
-        let orig = b.original_overlay.expect("应能读取原始 overlay");
-        let orig_scheme = b.original_scheme.expect("应能读取原始电源方案");
-        println!("ORIG overlay {:?} ({}) scheme {:?} ({})", orig, guid_name(&orig), orig_scheme, guid_name(&orig_scheme));
+        let orig_scheme = unsafe { get_active_scheme() }.expect("应能读取当前电源方案");
         let orig_bright = read_display_pref(&orig_scheme, &GUID_VIDEO_BRIGHTNESS);
         let orig_idle = read_display_pref(&orig_scheme, &GUID_VIDEO_IDLE);
+        let orig_sleep = read_setting_pref(&orig_scheme, &GUID_SLEEP_SUBGROUP, &GUID_STANDBYIDLE_TEST);
+        let orig_cpu = read_cpu_cap_backup(&orig_scheme);
         let orig_prefs = read_scheme_prefs(&orig_scheme);
-        let balanced_before = read_scheme_prefs(&SCHEME_BALANCED);
-        println!(
-            "ORIG display {:?} {:?}; whitelisted prefs orig={} [{}] balanced={} [{}]",
-            orig_bright,
-            orig_idle,
-            orig_prefs.len(),
-            subgroup_breakdown(&orig_prefs),
-            balanced_before.len(),
-            subgroup_breakdown(&balanced_before)
-        );
-        assert!(!orig_prefs.is_empty(), "应枚举到当前方案的电源子设置");
-        assert!(
-            orig_prefs.iter().any(|p| p.subgroup == GUID_PROCESSOR_SUBGROUP),
-            "应包含处理器子设置: [{}]",
-            subgroup_breakdown(&orig_prefs)
-        );
+        assert!(!orig_cpu.is_empty(), "应读到处理器子组 5 项设置");
 
         let a1 = Action::from_level(1);
         b.apply(&a1).expect("apply level1");
@@ -1220,115 +1399,73 @@ mod real_tests {
         for ev in &apply_events {
             println!("EVENT {}", ev);
         }
-        assert!(apply_events.iter().any(|e| e.contains("电源子设置保护")), "应记录复制事件日志");
-        let mut cur = GUID_BALANCED;
-        unsafe { PowerGetEffectiveOverlayScheme(&mut cur) };
+        assert!(apply_events.iter().any(|e| e.contains("写入处理器限制档") && e.contains("回读校验通过")), "应记录处理器限制档写入并回读通过");
         let cur_scheme = unsafe { get_active_scheme() }.unwrap();
-        println!("AFTER apply(1) scheme {} overlay {:?} ({})", guid_name(&cur_scheme), cur, guid_name(&cur));
-        assert_eq!(cur_scheme, SCHEME_BALANCED, "叠加层需要平衡基础方案承载");
-        assert_eq!(cur, GUID_BEST_POWER_EFFICIENCY);
-        let active_bright = read_display_pref(&cur_scheme, &GUID_VIDEO_BRIGHTNESS);
-        let active_idle = read_display_pref(&cur_scheme, &GUID_VIDEO_IDLE);
-        println!("AFTER apply(1) active display {:?} {:?}", active_bright, active_idle);
-        assert_eq!(active_bright.ac, orig_bright.ac, "切换基础方案后屏幕亮度（AC）不得变化");
-        assert_eq!(active_bright.dc, orig_bright.dc, "切换基础方案后屏幕亮度（DC）不得变化");
-        assert_eq!(active_idle.ac, orig_idle.ac, "切换基础方案后关屏超时（AC）不得变化");
-        assert_eq!(active_idle.dc, orig_idle.dc, "切换基础方案后关屏超时（DC）不得变化");
-        // 所有用户感知 + 处理器子设置都应复制到平衡方案。
-        // 注意：电源模式叠加层（如 best-power-efficiency/performance）激活后，Windows 会把少数隐藏处理器
-        // 性能项（睿频/核心驻留/调度策略等，本机 4–8 项）交给叠加层动态接管，读回的有效值和存储值都会
-        // 变成叠加层语义值；这属于 Windows 电源模式本身的设计。其余项必须与原方案逐项一致，
-        // 且不一致项只允许出现在处理器子系统。
-        let active_prefs = read_scheme_prefs(&SCHEME_BALANCED);
-        let mut mismatches = Vec::new();
-        let mut overlay_overridden = Vec::new();
+        assert_eq!(cur_scheme, orig_scheme, "只写处理器设置，不得切换基础电源方案");
+        let after1 = read_cpu_cap_backup(&cur_scheme);
+        let val = |g: Guid| after1.iter().find(|p| p.setting == g).copied();
+        assert_eq!(val(GUID_PROCTHROTTLEMIN).and_then(|p| p.ac), Some(5));
+        assert_eq!(val(GUID_PROCTHROTTLEMAX).and_then(|p| p.ac), Some(15));
+        assert_eq!(val(GUID_CPMINCORES).and_then(|p| p.ac), Some(15));
+        assert_eq!(val(GUID_CPMAXCORES).and_then(|p| p.ac), Some(15));
+        assert_eq!(val(GUID_PERFBOOSTMODE).and_then(|p| p.ac), Some(0));
+        assert_eq!(read_display_pref(&cur_scheme, &GUID_VIDEO_BRIGHTNESS), orig_bright, "屏幕亮度不得变化");
+        assert_eq!(read_display_pref(&cur_scheme, &GUID_VIDEO_IDLE), orig_idle, "关屏超时不得变化");
+        assert_eq!(read_setting_pref(&cur_scheme, &GUID_SLEEP_SUBGROUP, &GUID_STANDBYIDLE_TEST), orig_sleep, "睡眠超时不得变化");
+        // 除处理器 5 项外，其余子设置逐项不得变化
+        let after1_prefs = read_scheme_prefs(&cur_scheme);
         for p in &orig_prefs {
-            match active_prefs.iter().find(|q| q.subgroup == p.subgroup && q.setting == p.setting) {
-                Some(q) if q.ac == p.ac && q.dc == p.dc => {}
-                other => {
-                    if p.subgroup == GUID_PROCESSOR_SUBGROUP {
-                        overlay_overridden.push(format!("{:?}: orig={:?} effective={:?}", p.setting, p, other));
-                    } else {
-                        mismatches.push(format!(
-                            "{:?}/{:?}: orig={:?} effective={:?}",
-                            subgroup_name(&p.subgroup), p.setting, p, other
-                        ));
-                    }
-                }
+            if CPU_CAP_SETTINGS.iter().any(|g| *g == p.setting) {
+                continue;
             }
+            let q = after1_prefs.iter().find(|q| q.subgroup == p.subgroup && q.setting == p.setting);
+            assert_eq!(q, Some(p), "非处理器设置不得变化: {:?}/{:?}", subgroup_name(&p.subgroup), p.setting);
         }
-        println!(
-            "COPY CHECK: {} 项与复制源完全一致，{} 项处理器隐藏性能项由叠加层动态接管，{} 项真实差异",
-            orig_prefs.len() - overlay_overridden.len() - mismatches.len(),
-            overlay_overridden.len(),
-            mismatches.len()
-        );
-        for item in &overlay_overridden {
-            println!("  OVERLAY-MANAGED {}", item);
-        }
-        assert!(mismatches.is_empty(), "复制到平衡方案后非处理器子设置必须与原方案一致，差异: {mismatches:#?}");
-        assert!(
-            overlay_overridden.len() <= 8,
-            "由叠加层动态接管的处理器项不应超过 8 个，实际 {}: {overlay_overridden:#?}",
-            overlay_overridden.len()
-        );
 
         let a5 = Action::from_level(5);
         b.apply(&a5).expect("apply level5");
-        let mut cur5 = GUID_BALANCED;
-        unsafe { PowerGetEffectiveOverlayScheme(&mut cur5) };
-        println!("AFTER apply(5) overlay {:?} ({})", cur5, guid_name(&cur5));
-        assert_eq!(cur5, GUID_BEST_PERFORMANCE);
+        let _ = b.drain_events();
+        assert_eq!(read_cpu_cap_backup(&cur_scheme), orig_cpu, "5 档应恢复处理器原值");
+        assert_eq!(unsafe { get_active_scheme() }.unwrap(), orig_scheme, "5 档不得切换方案");
 
+        b.apply(&a1).expect("re-apply level1");
+        let _ = b.drain_events();
         b.restore();
         let restore_events = b.drain_events();
         for ev in &restore_events {
             println!("EVENT {}", ev);
         }
         assert!(restore_events.iter().any(|e| e.contains("已恢复")), "restore 应记录恢复日志");
-        let mut after = GUID_BALANCED;
-        unsafe { PowerGetEffectiveOverlayScheme(&mut after) };
-        let after_scheme = unsafe { get_active_scheme() }.unwrap();
-        println!(
-            "AFTER restore scheme {:?} ({}) overlay {:?} ({})",
-            after_scheme, guid_name(&after_scheme), after, guid_name(&after)
-        );
-        assert_eq!(after_scheme, orig_scheme, "restore 后必须回到原始基础电源方案");
-        assert_eq!(after, orig, "restore 后必须回到原始 overlay");
-        assert_eq!(
-            read_display_pref(&after_scheme, &GUID_VIDEO_BRIGHTNESS).ac,
-            orig_bright.ac,
-            "restore 后原方案屏幕亮度不得变化"
-        );
-        let after_balanced = read_scheme_prefs(&SCHEME_BALANCED);
-        let mut bal_diffs = Vec::new();
-        for p in &balanced_before {
-            match after_balanced.iter().find(|q| q.subgroup == p.subgroup && q.setting == p.setting) {
-                Some(q) if q.ac == p.ac && q.dc == p.dc => {}
-                other => bal_diffs.push(format!(
-                    "{:?}/{:?}: before={:?} after={:?}",
-                    subgroup_name(&p.subgroup), p.setting, p, other
-                )),
-            }
-        }
-        println!(
-            "BALANCED RESTORE CHECK: {}/{} 项一致，{} 项差异",
-            balanced_before.len() - bal_diffs.len(),
-            balanced_before.len(),
-            bal_diffs.len()
-        );
-        for d in bal_diffs.iter().take(12) {
-            println!("  BAL-DIFF {}", d);
-        }
-        assert!(
-            bal_diffs.is_empty(),
-            "restore 后必须把平衡方案的原始全部子设置写回，{} 项不一致: {bal_diffs:#?}",
-            bal_diffs.len()
-        );
-        assert_eq!(
-            read_scheme_prefs(&orig_scheme),
-            orig_prefs,
-            "restore 后原方案子设置不得变化"
-        );
+        assert_eq!(unsafe { get_active_scheme() }.unwrap(), orig_scheme, "restore 后仍是原基础电源方案");
+        assert_eq!(read_scheme_prefs(&orig_scheme), orig_prefs, "restore 后原方案子设置逐项恢复");
+        assert!(!cpu_backup_path(&dir).exists(), "恢复后应删除落盘备份");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod backup_tests {
+    use super::*;
+
+    #[test]
+    fn cpu_backup_roundtrip_and_guid_text() {
+        let dir = std::env::temp_dir().join(format!("nputune_backup_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let scheme = Guid { data1: 0x8294_8b79, data2: 0x0f07, data3: 0x4fce, data4: [0x86, 0x1d, 0xda, 0x63, 0xb9, 0xda, 0x2c, 0xe2] };
+        assert_eq!(parse_guid_text(&guid_to_text(&scheme)), Some(scheme));
+        let prefs = vec![
+            SchemePref { subgroup: GUID_PROCESSOR_SUBGROUP, setting: GUID_PROCTHROTTLEMIN, ac: Some(100), dc: Some(5) },
+            SchemePref { subgroup: GUID_PROCESSOR_SUBGROUP, setting: GUID_PERFBOOSTMODE, ac: Some(2), dc: None },
+            // 非处理器设置即使出现在篡改文件中也必须被忽略
+            SchemePref { subgroup: GUID_VIDEO_SUBGROUP, setting: GUID_VIDEO_IDLE, ac: Some(1), dc: Some(1) },
+        ];
+        save_cpu_cap_backup(&dir, &scheme, &prefs).unwrap();
+        let (s, loaded) = load_cpu_cap_backup(&dir).expect("应能读回备份");
+        assert_eq!(s, scheme);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0], prefs[0]);
+        assert_eq!(loaded[1], prefs[1]);
+        assert!(loaded.iter().all(|p| p.subgroup == GUID_PROCESSOR_SUBGROUP));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

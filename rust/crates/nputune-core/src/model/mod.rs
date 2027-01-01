@@ -148,6 +148,10 @@ pub struct ModelStatus {
     pub loss_delta: f32,
     pub last_loss: f32,
     pub infer_us: f32,
+    /// 最近一次推理耗时（微秒）
+    pub last_infer_us: u64,
+    /// 本进程累计完成的模型推理次数（用于界面如实展示 NPU 是否真的在跑模型）
+    pub infer_count: u64,
     pub last_probs: Vec<f32>,
     pub param_drift: f32,
     pub reset_count: u64,
@@ -183,6 +187,8 @@ pub struct PolicyModel {
     loss_ema: f32,
     loss_start: Option<f32>,
     infer_us_ema: f32,
+    last_infer_us: u64,
+    infer_count: u64,
     last_probs: [f32; OUT_DIM],
     last_loss: f32,
     last_reason: String,
@@ -252,6 +258,8 @@ impl PolicyModel {
             loss_ema: 0.0,
             loss_start: None,
             infer_us_ema: 0.0,
+            last_infer_us: 0,
+            infer_count: 0,
             last_probs: [0.2; OUT_DIM],
             last_loss: 0.0,
             last_reason: "等待首次推理".into(),
@@ -545,6 +553,8 @@ impl PolicyModel {
         } else {
             self.infer_us_ema * 0.9 + us as f32 * 0.1
         };
+        self.last_infer_us = us;
+        self.infer_count = self.infer_count.saturating_add(1);
         self.last_probs = probs;
         self.last_contributions = self.explain(&x, raw, &probs, idx);
         let reason = format!(
@@ -665,6 +675,8 @@ impl PolicyModel {
             loss_delta: round4(self.loss_ema - loss_start),
             last_loss: round4(self.last_loss),
             infer_us: round1(self.infer_us_ema),
+            last_infer_us: self.last_infer_us,
+            infer_count: self.infer_count,
             last_probs: self.last_probs.iter().map(|v| round3(*v)).collect(),
             param_drift: self.param_drift(),
             reset_count: self.reset_count,

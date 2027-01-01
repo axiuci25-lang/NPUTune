@@ -35,6 +35,12 @@ function Get-ActiveSchemeGuid {
     if (-not $m.Success) { throw "无法读取当前电源方案：$out" }
     return $m.Value.ToLower()
 }
+function Get-SubProcessorValue([string]$settingGuid) {
+    $lines = @(powercfg /qh SCHEME_CURRENT SUB_PROCESSOR $settingGuid)
+    $ac = (($lines | Select-String '当前交流电源设置索引' | Select-Object -First 1).Line -replace '.*:\s*','').Trim()
+    $dc = (($lines | Select-String '当前直流电源设置索引' | Select-Object -First 1).Line -replace '.*:\s*','').Trim()
+    return "$ac/$dc"
+}
 function Get-NputuneUninstallEntries {
     $res = @()
     foreach ($rootKey in @('HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall')) {
@@ -77,7 +83,7 @@ function Read-JsonlSamples([string]$path) {
 function Assert-JniOutput([string[]]$lines, [bool]$allowCpu) {
     $text = $lines -join "`n"
     $mustTrue = @('init_ok=true', 'snapshot_backend_real=true', 'snapshot_has_model=true', 'cmd_ok=true',
-        'bad_rejected=true', 'smart_ok=true', 'target_5w_ok=true', 'bad_target_rejected=true', 'target_off_ok=true')
+        'processor_cap_off=true', 'bad_rejected=true', 'smart_ok=true', 'target_5w_ok=true', 'bad_target_rejected=true', 'target_off_ok=true')
     foreach ($token in $mustTrue) {
         if ($text -notmatch [regex]::Escape($token)) { throw "JNI 冒烟缺少断言：$token`n$text" }
     }
@@ -96,7 +102,32 @@ if ($existing.Count -gt 0) {
 }
 if (Get-Process NPUTune -ErrorAction SilentlyContinue) { throw '检测到 NPUTune 正在运行，请先退出再运行 MSI 回归。' }
 
+$cpuGuids = @(
+    '893dee8e-2bef-41e0-89c6-b55d0929964c', # PROCTHROTTLEMIN
+    'bc5038f7-23e0-4960-96da-33abaf5935ec', # PROCTHROTTLEMAX
+    '0cc5b647-c1df-4637-891a-dec35c318583', # CPMINCORES
+    'ea062031-0e34-4ff1-9b6d-eb1059334028', # CPMAXCORES
+    'be337238-0d82-4146-a960-4f3749d470c7'  # PERFBOOSTMODE
+)
+function Get-CpuPrefsSnapshot {
+    ($cpuGuids | ForEach-Object { "${_}=$(Get-SubProcessorValue $_)" }) -join ';'
+}
+function Restore-CpuPrefs([string]$scheme, [string]$snapshot) {
+    # 兜底清理：用运行前的 5 项处理器快照写回，避免回归异常中断时把限制档留在系统里
+    if (-not $scheme -or -not $snapshot) { return }
+    foreach ($part in $snapshot.Split(';')) {
+        $kv = $part.Split('=')
+        if ($kv.Count -ne 2) { continue }
+        $setting = $kv[0]
+        $pair = $kv[1].Split('/')
+        if ($pair.Count -ne 2) { continue }
+        & powercfg /setacvalueindex $scheme SUB_PROCESSOR $setting $pair[0] *> $null
+        & powercfg /setdcvalueindex $scheme SUB_PROCESSOR $setting $pair[1] *> $null
+    }
+    & powercfg /setactive $scheme *> $null
+}
 $beforeScheme = Get-ActiveSchemeGuid
+$beforeCpuPrefs = Get-CpuPrefsSnapshot
 $productCode = $null
 $installed = $false
 $exitCode = 0
@@ -163,8 +194,15 @@ try {
     $overW = [math]::Round(([double]$hit.package_power_w - [double]$hit.power_target_w), 2)
     Write-Host "    source=$($hit.source) · level=$($hit.level) · 实测 $([math]::Round($hit.package_power_w,2)) W > 目标 0.5 W（超出 +$overW W）" -ForegroundColor DarkGray
 
-    Write-Host '==> [3/5] 正常关闭窗口并确认电源方案与数据清理' -ForegroundColor Cyan
-    $winProc = Get-Process NPUTune -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($installAbs, [StringComparison]::OrdinalIgnoreCase) -and $_.MainWindowTitle -like '*NPUTune*' } | Select-Object -First 1
+    Write-Host '==> [3/5] 正常关闭窗口并确认处理器设置恢复且方案未被切换' -ForegroundColor Cyan
+    # 日志里的首个采样可能早于窗口创建完成，轮询等待主窗口出现（最多 15 秒）
+    $winProc = $null
+    $winDeadline = (Get-Date).AddSeconds(15)
+    while ((Get-Date) -lt $winDeadline) {
+        $winProc = Get-Process NPUTune -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($installAbs, [StringComparison]::OrdinalIgnoreCase) -and $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -like '*NPUTune*' } | Select-Object -First 1
+        if ($winProc) { break }
+        Start-Sleep -Milliseconds 300
+    }
     if (-not $winProc) { throw '找不到已安装版 NPUTune 的主窗口' }
     [void]$winProc.CloseMainWindow()
     $deadline = (Get-Date).AddSeconds(12)
@@ -177,8 +215,11 @@ try {
     if ($alive) { throw '点击关闭后进程未退出（检查 minimize_to_tray 配置是否生效）' }
     Start-Sleep -Milliseconds 800
     $afterScheme = Get-ActiveSchemeGuid
-    if ($afterScheme -ne $beforeScheme) { throw "退出后未恢复原电源方案：before=$beforeScheme after=$afterScheme" }
-    Write-Host "    进程已退出 · 电源方案恢复为 $afterScheme" -ForegroundColor DarkGray
+    if ($afterScheme -ne $beforeScheme) { throw "退出后活动电源方案发生变化：before=$beforeScheme after=$afterScheme" }
+    $afterCpuPrefs = Get-CpuPrefsSnapshot
+    if ($afterCpuPrefs -ne $beforeCpuPrefs) { throw "退出后处理器设置未恢复：`nbefore=$beforeCpuPrefs`nafter=$afterCpuPrefs" }
+    if (Test-Path (Join-Path $cfgDir 'cpu_cap_backup.json')) { throw '退出后仍残留 cpu_cap_backup.json' }
+    Write-Host "    进程已退出 · 电源方案未切换（$afterScheme）· 处理器 5 项已恢复" -ForegroundColor DarkGray
 
     Write-Host '==> [4/5] JNI 探针：验证安装目录运行时、NPU 设备与 set_power_target 命令' -ForegroundColor Cyan
     $jniOut = & "$jdkHome\bin\javac.exe" -encoding UTF-8 -cp (Join-Path $appDir 'nputune-app.jar') -d $jniDir (Join-Path $root 'scripts\JniSmoke.java') 2>&1
@@ -223,6 +264,10 @@ try {
     $exitCode = 1
 } finally {
     Stop-TestApp
+    if ($exitCode -ne 0) {
+        # 回归失败或中途中断时务必把处理器 5 项写回基线，不能留下限频残留
+        try { Restore-CpuPrefs $beforeScheme $beforeCpuPrefs } catch {}
+    }
     if ($installed -and -not $KeepInstalled) {
         try {
             if (-not $productCode) {

@@ -174,14 +174,13 @@ impl Plugin for NpuPowerPlugin {
             id: PLUGIN_ID.into(),
             name: "NPU 功耗面板".into(),
             version: crate::APP_VERSION.into(),
-            description: "实时展示 NPU 利用率、CPU Package 封装功耗（RAPL PKG）、GPU/视频引擎负载与温度，并用 ONNX 小型 GRU 策略模型结合 6 类负载识别智能选择功耗档位；档位通过 Windows 电源模式与 NPU 活跃进程效率模式落地。".into(),
+            description: "实时展示 NPU 利用率、CPU Package 封装功耗（RAPL PKG）、GPU/视频引擎负载与温度，并用 ONNX 小型 GRU 策略模型结合 6 类负载识别智能选择功耗档位；通过当前电源方案的处理器频率/核心上限/睿频限制与 NPU 活跃进程效率模式落地，只控处理器，不切换电源方案、不改亮度/息屏/睡眠等设置。".into(),
             capabilities: vec![
                 "telemetry:npu_util".into(),
                 "telemetry:package_power".into(),
                 "telemetry:temperature".into(),
                 "telemetry:gpu_video_engine".into(),
-                "control:power_overlay".into(),
-                "control:power_subsets".into(),
+                "control:processor_cap".into(),
                 "control:process_ecoqos".into(),
                 "control:software_power_target".into(),
                 "policy:heuristic".into(),
@@ -190,10 +189,9 @@ impl Plugin for NpuPowerPlugin {
                 "policy:explainable".into(),
             ],
             knobs: vec![
-                "Windows 电源模式叠加层（节能 / 平衡 / 性能）".into(),
-                "处理器电源子设置（最小/最大处理器状态）".into(),
+                "处理器限制档（当前电源方案的最小/最大处理器状态、最少/最多核心数、睿频模式；不切换方案、不改其它电源设置）".into(),
                 "NPU 活跃进程效率模式（EcoQoS）".into(),
-                "软件功耗目标（0.5–45.0 W，0.1 W 步进）".into(),
+                "软件功耗目标（0.5–45.0 W，0.1 W 步进；超限显著时按目标启用分级处理器限制档，5 W → 关睿频 + 最大 20% + 核心上限 25%）".into(),
             ],
         }
     }
@@ -315,6 +313,8 @@ impl Plugin for NpuPowerPlugin {
                     loss_delta: 0.0,
                     last_loss: 0.0,
                     infer_us: 0.0,
+                    last_infer_us: 0,
+                    infer_count: 0,
                     last_probs: vec![],
                     param_drift: 0.0,
                     reset_count: 0,
@@ -410,12 +410,13 @@ mod tests {
     }
 
     #[test]
-    fn manifest_declares_software_power_target_and_power_subsets() {
+    fn manifest_declares_software_power_target_and_processor_cap() {
         let dir = std::env::temp_dir();
         let plugin = NpuPowerPlugin::new(&dir, dir.join("missing-ort.dll").as_path());
         let m = plugin.manifest();
         assert!(m.capabilities.iter().any(|c| c == "control:software_power_target"));
-        assert!(m.capabilities.iter().any(|c| c == "control:power_subsets"));
+        assert!(m.capabilities.iter().any(|c| c == "control:processor_cap"));
+        assert!(!m.capabilities.iter().any(|c| c == "control:power_overlay"), "不再声明叠加层控制");
         assert!(m.knobs.iter().any(|k| k.contains("软件功耗目标") && k.contains("0.5–45.0 W")));
     }
 }

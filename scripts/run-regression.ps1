@@ -109,7 +109,7 @@ if (-not $SkipJni) {
         if ($jcode -ne 0) { throw "JniSmoke 退出码 $jcode`n$($jo -join "`n")" }
         $text = $jo -join "`n"
         $mustTrue = @('init_ok=true', 'snapshot_backend_real=true', 'snapshot_has_model=true', 'cmd_ok=true',
-            'bad_rejected=true', 'smart_ok=true', 'target_5w_ok=true', 'bad_target_rejected=true', 'target_off_ok=true')
+            'processor_cap_off=true', 'bad_rejected=true', 'smart_ok=true', 'target_5w_ok=true', 'bad_target_rejected=true', 'target_off_ok=true')
         foreach ($token in $mustTrue) { if ($text -notmatch [regex]::Escape($token)) { throw "缺少断言 $token`n$text" } }
         if ($text -notmatch 'hw_readonly=true') { throw "未确认 hardware_writable=false`n$text" }
         if ($text -notmatch 'shutdown=.*"ok":true') { throw "shutdown 未返回 ok`n$text" }

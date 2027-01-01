@@ -1,7 +1,7 @@
 //! 引擎：持有配置、后端、插件、日志与告警，按固定周期采样并执行调控。
 //! 对外提供 JSON 快照与 JSON 命令，JNI 层只做字符串转发。
 
-use crate::backend::{create_backend, now_ms, Action, Backend, Sample};
+use crate::backend::{create_backend, now_ms, Action, Backend, CpuCapProfile, Sample};
 use crate::config::Config;
 use crate::controller::LoadClass;
 use crate::logging::JsonlLogger;
@@ -30,6 +30,10 @@ pub struct Engine {
     last_action: Option<Action>,
     applied_level: u8,
     applied_source: String,
+    /// 软件功耗目标是否正在启用分级处理器限制档（关睿频/限核/最大状态）；带迟滞避免反复切换
+    power_target_cap_active: bool,
+    /// 处于限制档状态时连续低于释放阈值的采样次数（连续 2 次才解除）
+    power_target_below_ticks: u8,
     tick_count: u64,
     last_tick_ms: u64,
     started_ms: u64,
@@ -134,7 +138,7 @@ fn apply_autostart(_enabled: bool, _exe_path: &str) -> Result<()> {
 
 /// 软件功耗目标：实测 CPU 封装功耗超过目标（留 0.15 W 读数容差）时压低档位。
 /// 注意这不是硬件 NPU 功率寄存器限幅——Windows 下 Intel NPU 驱动未开放写入接口；
-/// 它通过 Windows 电源模式叠加层、EcoQoS 与矩阵策略把系统往目标方向推。
+/// 它通过当前电源方案的处理器限制档、EcoQoS 与矩阵策略把系统往目标方向推。
 fn apply_power_target(base: u8, target_w: f32, power_w: Option<f32>) -> (u8, bool) {
     if target_w <= 0.0 {
         return (base, false);
@@ -154,6 +158,26 @@ fn apply_power_target(base: u8, target_w: f32, power_w: Option<f32>) -> (u8, boo
     (lowered.min(base).clamp(1, 5), true)
 }
 
+/// 是否应在当前读数下启用处理器限制档：超过目标 0.15 W 且超出量显著（0.5 W 或目标 5% 中的较大者）。
+fn power_target_cap_trigger(target_w: f32, power_w: f32) -> bool {
+    if target_w <= 0.0 || power_w <= target_w + 0.15 {
+        return false;
+    }
+    let over = power_w - target_w;
+    over > 0.5_f32.max(target_w * 0.05)
+}
+
+/// 按功耗目标选出的软件处理器档位（见 CpuCapProfile 实测说明）。
+fn power_target_cap_profile(target_w: f32) -> Option<CpuCapProfile> {
+    CpuCapProfile::for_target_w(target_w)
+}
+
+/// 释放阈值：功耗回落到目标的 75% 以下（并连续 3 个采样周期）才解除处理器限制档，避免在目标附近或底噪附近来回切换。
+/// 例：5 W 目标释放线 3.75 W 低于本机空闲底噪 4–6.5 W，空闲时不会反复「解除→立刻重触发」。
+fn power_target_cap_release_threshold(target_w: f32) -> f32 {
+    target_w * 0.75
+}
+
 impl Engine {
     pub fn new(data_dir: PathBuf, exe_path: String, cfg_override: Option<Config>) -> Self {
         let _ = std::fs::create_dir_all(&data_dir);
@@ -163,7 +187,7 @@ impl Engine {
         let mut plugins = PluginManager::new();
         let empty = PathBuf::new();
         plugins.register(Box::new(NpuPowerPlugin::new(&data_dir, ort_dll.as_ref().unwrap_or(&empty))));
-        let backend = create_backend(&cfg.backend, &cfg.mock_scenario);
+        let backend = create_backend(&cfg.backend, &cfg.mock_scenario, &data_dir);
         let started_ms = now_ms();
         let mut warnings = Vec::new();
         if ort_dll.is_none() {
@@ -183,6 +207,8 @@ impl Engine {
             last_action: None,
             applied_level: 3,
             applied_source: "init".into(),
+            power_target_cap_active: false,
+            power_target_below_ticks: 0,
             tick_count: 0,
             last_tick_ms: 0,
             started_ms,
@@ -203,6 +229,53 @@ impl Engine {
         self.alerts.push_back(Alert { ts_ms: ts, severity: severity.into(), source: source.into(), message: message.into() });
         while self.alerts.len() > 50 {
             self.alerts.pop_front();
+        }
+    }
+
+    /// 综合软件功耗目标：返回 (有效档位, 当前是否超目标, 处理器限制档, 是否正在强制限功耗)。
+    /// 超过目标且幅度显著时按目标就近选择实测处理器档位（5 W → 关睿频+2 核+最大 20%，约 5.3 W）并压到 1 档；
+    /// 带迟滞避免在目标附近振荡。
+    fn power_target_decision(
+        &mut self,
+        base: u8,
+        sample: &Sample,
+    ) -> (u8, bool, Option<CpuCapProfile>, bool) {
+        let target = self.cfg.power_target_w;
+        if target <= 0.0 {
+            self.power_target_cap_active = false;
+            self.power_target_below_ticks = 0;
+            return (base, false, None, false);
+        }
+        let profile = power_target_cap_profile(target);
+        let Some(p) = sample.package_power_w else {
+            if self.power_target_cap_active {
+                return (1, false, profile, true);
+            }
+            return (base, false, None, false);
+        };
+        let exceeded = p > target + 0.15;
+        if !self.power_target_cap_active {
+            if power_target_cap_trigger(target, p) {
+                self.power_target_cap_active = true;
+                self.power_target_below_ticks = 0;
+            }
+        } else if p <= power_target_cap_release_threshold(target) {
+            self.power_target_below_ticks = self.power_target_below_ticks.saturating_add(1);
+            if self.power_target_below_ticks >= 3 {
+                self.power_target_cap_active = false;
+                self.power_target_below_ticks = 0;
+            }
+        } else {
+            self.power_target_below_ticks = 0;
+        }
+        if self.power_target_cap_active {
+            // 限制档生效期间始终按 1 档 + 处理器限制档压制；是否“超目标”仍如实反映当前读数
+            (1, exceeded, profile, true)
+        } else if exceeded {
+            let (lvl, _) = apply_power_target(base, target, Some(p));
+            (lvl, true, None, false)
+        } else {
+            (base, false, None, false)
         }
     }
 
@@ -241,26 +314,39 @@ impl Engine {
         } else {
             (self.cfg.manual_level.clamp(1, 5), "manual".to_string())
         };
-        // 软件功耗目标（数值上限，如 5.0 W）：超过目标时降档；不改变用户保存的手动档位本身
-        let (target_level, target_exceeded) =
-            apply_power_target(level, self.cfg.power_target_w, sample.package_power_w);
-        if target_exceeded {
+        // 软件功耗目标（数值上限，如 5.0 W）：超过目标时降档；幅度显著时在原方案上按目标启用
+        // 分级处理器限制档（5 W → 关睿频 + 核心 25% + 最大状态 20%，实测满载约 5.3 W）。
+        // 不改变用户保存的手动档位本身。
+        let (target_level, target_exceeded, cpu_cap, target_enforcing) =
+            self.power_target_decision(level, &sample);
+        if target_enforcing || target_exceeded {
             level = if smart { target_level.max(self.cfg.min_level) } else { target_level };
             source = format!("{source}+power_target");
-            if let Some(p) = sample.package_power_w {
-                self.push_alert(
-                    "warn",
-                    &format!(
-                        "封装功耗 {:.2} W 超过目标 {:.2} W，已降至 {} 档；Windows 不支持写入 NPU 硬功耗上限，极端 NPU 负载仍可能高于目标",
-                        p, self.cfg.power_target_w, level
-                    ),
-                    "power_target",
-                );
+            if target_exceeded {
+                if let Some(p) = sample.package_power_w {
+                    let cap_note = if let Some(profile) = cpu_cap {
+                        format!(
+                            "并启用处理器限制档（{}，实测 4 核 CPU 满载约 {:.1} W）；NPU 满载或平台底噪高于目标时仍可能超出",
+                            profile.label(),
+                            profile.expected_full_load_w()
+                        )
+                    } else {
+                        "；Windows 不支持写入 NPU 硬功耗上限，极端 NPU 负载仍可能高于目标".to_string()
+                    };
+                    self.push_alert(
+                        "warn",
+                        &format!(
+                            "封装功耗 {:.2} W 超过目标 {:.2} W，已降至 {} 档{}",
+                            p, self.cfg.power_target_w, level, cap_note
+                        ),
+                        "power_target",
+                    );
+                }
             }
         }
         self.applied_level = level;
         self.applied_source = source.clone();
-        let action = Action::from_level(level);
+        let action = Action::from_level_with_cpu_cap(level, cpu_cap);
         if let Err(e) = self.backend.apply(&action) {
             self.push_alert("error", &format!("应用档位 {level} 失败：{e}"), "backend");
         }
@@ -286,10 +372,15 @@ impl Engine {
                 "load_class": LoadClass::from_sample(&sample).key(),
                 "on_ac": sample.on_ac,
                 "battery_pct": sample.battery_pct,
-                "overlay": action.overlay,
                 "ecoqos": action.ecoqos,
                 "power_target_w": self.cfg.power_target_w,
                 "power_target_exceeded": target_exceeded,
+                "power_target_enforcing": target_enforcing,
+                "cpu_cap_max_pct": cpu_cap.map(|c| c.max_pct),
+                "cpu_cap_cores_pct": cpu_cap.map(|c| c.cores_pct),
+                "cpu_cap_boost_mode": cpu_cap.map(|c| c.boost_mode),
+                "cpu_cap": cpu_cap,
+                "level_cap": action.level_cap,
             }));
         }
 
@@ -330,7 +421,9 @@ impl Engine {
             "ts": now_ms(),
             "version": APP_VERSION,
             "backend": self.backend.name(),
+            // 界面历史曲线按 tick 去重，ts 只用于日志/展示
             "tick": self.tick_count,
+            "sample_ts": sample.ts_ms,
             "last_tick_ms": self.last_tick_ms,
             "started_ms": self.started_ms,
             "npu": {
@@ -391,13 +484,22 @@ impl Engine {
                 "enabled": self.cfg.power_target_w > 0.0,
                 "exceeded": self.cfg.power_target_w > 0.0
                     && sample.package_power_w.map(|p| p > self.cfg.power_target_w + 0.15).unwrap_or(false),
+                "enforcing": self.cfg.power_target_w > 0.0 && self.power_target_cap_active,
+                "cpu_cap": if self.cfg.power_target_w > 0.0 && self.power_target_cap_active {
+                    power_target_cap_profile(self.cfg.power_target_w)
+                } else {
+                    None
+                },
                 "over_w": sample.package_power_w.map(|p| (p - self.cfg.power_target_w).max(0.0)).unwrap_or(0.0),
                 "hardware_writable": false,
-                "note": "软件策略目标（0.15 W 容差）；Intel NPU 驱动只读功率域（canControl=0），Windows 无公开 NPU 硬限幅接口，极端 NPU 负载下不保证低于目标。"
+                "note": "软件策略目标（0.15 W 容差）：超目标先降档，幅度显著时在当前原电源方案启用分级处理器限制档（5 W → 关睿频 + 核心 25% + 最大状态 20%，实测 4 核 CPU 满载约 5.5 W；按最近实测档位选择 3.8 / 5.5 / 10.4 / 24.1 / 24.8 W），回落到目标 75% 以下连续 3 次解除；Intel NPU 驱动只读功率域（canControl=0），Windows 无公开 NPU 硬限幅接口，NPU 满载或平台底噪高于目标时仍可能高于目标。"
             },
             "knobs": {
-                "overlay": action.overlay,
                 "ecoqos": action.ecoqos,
+                "cpu_cap": action.cpu_cap.or(action.level_cap),
+                "level_cap": action.level_cap,
+                "target_cap": action.cpu_cap,
+                "cpu_cap_pct": action.cpu_cap.or(action.level_cap).map(|c| c.max_pct),
                 "npu_power_limit_writable": false,
                 "npu_power_readable": false,
                 "npu_freq_readable": false,
@@ -423,7 +525,7 @@ impl Engine {
             "warnings": self.warnings,
             "capabilities": {
                 "npu_power_limit_writable": false,
-                "note": "Windows 没有公开接口写入 Intel NPU 功耗上限；档位通过 Windows 电源模式叠加层与 NPU 活跃进程效率模式落地。NPU 专属功耗/频率/温度无公开读取接口，面板如实显示 N/A。"
+                "note": "Windows 没有公开接口写入 Intel NPU 功耗上限；档位通过对当前电源方案的处理器频率/睿频/核心上限设置与 NPU 活跃进程效率模式落地，不切换基础电源方案，不修改亮度、息屏、睡眠、硬盘、电池、PCIe、按钮等设置。NPU 专属功耗/频率/温度无公开读取接口，面板如实显示 N/A。"
             }
         })
     }
@@ -445,7 +547,7 @@ impl Engine {
     fn rebuild_backend(&mut self) {
         self.backend.restore();
         self.flush_backend_events();
-        self.backend = create_backend(&self.cfg.backend, &self.cfg.mock_scenario);
+        self.backend = create_backend(&self.cfg.backend, &self.cfg.mock_scenario, &self.data_dir);
     }
 
     /// 处理 JSON 命令，返回 {ok, data|error}
@@ -475,16 +577,13 @@ impl Engine {
                         p.feedback(&sample, &self.cfg, self.cfg.manual_level);
                     }
                     // 手动设定立即生效一次，不等下一个周期（仍受软件功耗目标约束）
-                    let (eff_level, target_exceeded) = apply_power_target(
-                        self.cfg.manual_level,
-                        self.cfg.power_target_w,
-                        sample.package_power_w,
-                    );
-                    let action = Action::from_level(eff_level);
+                    let (eff_level, target_exceeded, cpu_cap, target_enforcing) =
+                        self.power_target_decision(self.cfg.manual_level, &sample);
+                    let action = Action::from_level_with_cpu_cap(eff_level, cpu_cap);
                     let _ = self.backend.apply(&action);
                     self.last_action = Some(action);
                     self.applied_level = eff_level;
-                    self.applied_source = if target_exceeded { "manual+power_target".into() } else { "manual".into() };
+                    self.applied_source = if target_exceeded || target_enforcing { "manual+power_target".into() } else { "manual".into() };
                     self.save_cfg().map(|_| self.snapshot())
                 }
             }
@@ -527,7 +626,19 @@ impl Engine {
                     Err(anyhow!("功耗目标不能低于 0.5 W；关闭请传 0"))
                 } else {
                     self.cfg.power_target_w = if w == 0.0 { 0.0 } else { ((w * 10.0).round() / 10.0).clamp(0.5, 45.0) };
-                    self.save_cfg().map(|_| self.snapshot())
+                    // 目标值变化后重置迟滞状态：关闭/调高目标立即解除旧限制档，调低目标立即按新档位重算
+                    self.power_target_cap_active = false;
+                    self.power_target_below_ticks = 0;
+                    match self.save_cfg() {
+                        Ok(()) => {
+                            // 立即按新目标重算一次，确保关闭目标时马上解除处理器上限、设置新目标时马上生效
+                            if self.last_sample.is_some() {
+                                self.tick();
+                            }
+                            Ok(self.snapshot())
+                        }
+                        Err(e) => Err(anyhow!(e.to_string())),
+                    }
                 }
             }
             "set_settings" => self.cmd_set_settings(payload),
@@ -786,7 +897,8 @@ mod tests {
         let r = eng.handle_command(&json!({"cmd":"set_manual_level","level":5}));
         assert_eq!(r["ok"], true);
         assert_eq!(r["data"]["level"]["current"], 5);
-        assert_eq!(r["data"]["knobs"]["overlay"], "best-performance");
+        assert!(r["data"]["knobs"]["cpu_cap"].is_null(), "5 档满血不施加处理器限制档");
+        assert!(r["data"]["knobs"]["level_cap"].is_null(), "5 档 level_cap 应为空");
         // 越界参数必须拒绝
         let r = eng.handle_command(&json!({"cmd":"set_bounds","min":4,"max":2}));
         assert_eq!(r["ok"], false);
@@ -925,15 +1037,96 @@ mod tests {
         let last: Value = serde_json::from_str(log_text.lines().last().unwrap()).unwrap();
         assert_eq!(last["power_target_w"], 0.5);
         assert_eq!(last["power_target_exceeded"], true);
+        assert_eq!(last["power_target_enforcing"], true);
+        assert_eq!(last["cpu_cap_max_pct"], 15);
+        assert_eq!(last["cpu_cap_cores_pct"], 15);
+        assert_eq!(last["cpu_cap_boost_mode"], 0);
 
         // 0 关闭：后续 tick 不再带目标来源
         let r = eng.handle_command(&json!({"cmd":"set_power_target","power_target_w":0.0}));
         assert_eq!(r["ok"], true);
         let snap = r["data"].clone();
         assert_eq!(snap["power_target"]["enabled"], false);
+        assert_eq!(snap["power_target"]["enforcing"], false);
+        assert!(snap["power_target"]["cpu_cap"].is_null());
+        assert!(snap["knobs"].get("cpu_cap").map(|v| v.is_null()).unwrap_or(false));
         assert!(!snap["power_target"]["exceeded"].as_bool().unwrap());
         eng.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn power_target_cpu_cap_triggers_hysteresis_and_releases() {
+        // 触发条件：超过目标 +0.15 容差且超出量超过 max(0.5 W, 目标 5%)
+        assert!(!power_target_cap_trigger(5.0, 5.10));
+        assert!(!power_target_cap_trigger(5.0, 5.30));
+        assert!(power_target_cap_trigger(5.0, 5.60));
+        assert!(!power_target_cap_trigger(45.0, 45.50));
+        assert!(power_target_cap_trigger(45.0, 47.50));
+        assert!(!power_target_cap_trigger(0.0, 20.0));
+        assert!((power_target_cap_release_threshold(5.0) - 3.75).abs() < 0.001);
+
+        let dir = std::env::temp_dir().join(format!("nputune_engine_test_cpu_cap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = mock_cfg();
+        cfg.mode = "manual".into();
+        cfg.manual_level = 5;
+        cfg.power_target_w = 5.0;
+        let mut eng = engine_for_test(&dir, cfg);
+        eng.tick();
+        let snap = eng.snapshot();
+        assert_eq!(snap["power_target"]["enforcing"], true);
+        // 5 W 目标：关睿频 + 核心 25%（约 2 核）+ 最大状态 20%，实测满载约 5.5 W
+        assert_eq!(snap["power_target"]["cpu_cap"]["max_pct"], 20);
+        assert_eq!(snap["power_target"]["cpu_cap"]["cores_pct"], 25);
+        assert_eq!(snap["power_target"]["cpu_cap"]["boost_mode"], 0);
+        assert_eq!(snap["knobs"]["cpu_cap"]["max_pct"], 20);
+        assert_eq!(snap["knobs"]["cpu_cap"]["cores_pct"], 25);
+        assert_eq!(snap["knobs"]["cpu_cap"]["boost_mode"], 0);
+        assert_eq!(snap["level"]["current"], 1);
+        assert!(snap["level"]["source"].as_str().unwrap().contains("+power_target"));
+        let alerts = snap["alerts"].as_array().unwrap();
+        assert!(alerts.iter().any(|a| {
+            let m = a["message"].as_str().unwrap_or("");
+            m.contains("处理器限制档") && m.contains("核心上限 25%") && m.contains("睿频关闭")
+        }));
+
+        // 关闭目标立即重算并解除限制档（无需等待下一个采样周期）
+        let r = eng.handle_command(&json!({"cmd":"set_power_target","power_target_w":0.0}));
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["data"]["power_target"]["enforcing"], false);
+        assert!(r["data"]["power_target"]["cpu_cap"].is_null());
+        assert!(r["data"]["knobs"]["cpu_cap"].is_null());
+        assert!(!r["data"]["level"]["source"].as_str().unwrap().contains("+power_target"));
+        eng.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cpu_cap_profile_ladder_picks_nearest_measured_tier() {
+        let p05 = power_target_cap_profile(0.5).unwrap();
+        assert_eq!((p05.max_pct, p05.cores_pct, p05.boost_mode), (15, 15, 0));
+        assert!((p05.expected_full_load_w() - 3.8).abs() < 0.01);
+
+        let p5 = power_target_cap_profile(5.0).unwrap();
+        assert_eq!((p5.max_pct, p5.cores_pct, p5.boost_mode), (20, 25, 0));
+        assert!((p5.expected_full_load_w() - 5.5).abs() < 0.01);
+        assert!(p5.label().contains("核心上限 25%") && p5.label().contains("睿频关闭"));
+
+        let p10 = power_target_cap_profile(10.0).unwrap();
+        assert_eq!((p10.max_pct, p10.cores_pct, p10.boost_mode), (100, 100, 0));
+        assert!((p10.expected_full_load_w() - 10.4).abs() < 0.01);
+
+        let p20 = power_target_cap_profile(20.0).unwrap();
+        assert_eq!((p20.max_pct, p20.cores_pct, p20.boost_mode), (60, 100, 1));
+        assert!((p20.expected_full_load_w() - 24.1).abs() < 0.01);
+
+        let p30 = power_target_cap_profile(30.0).unwrap();
+        assert_eq!((p30.max_pct, p30.cores_pct, p30.boost_mode), (80, 100, 1));
+        assert!((p30.expected_full_load_w() - 24.8).abs() < 0.01);
+
+        assert!(power_target_cap_profile(0.0).is_none());
+        assert!(power_target_cap_profile(-1.0).is_none());
     }
 
     #[test]

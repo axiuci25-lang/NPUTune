@@ -224,7 +224,18 @@ if (Test-Path $logPath) {
     $npu = [double[]]@($targetSamples | ForEach-Object { [double]$_.npu_util_pct })
     $temps = [double[]]@($targetSamples | ForEach-Object { if ($null -ne $_.temp_c) { [double]$_.temp_c } })
     $exceeded = @($targetSamples | Where-Object { $_.power_target_exceeded -eq $true })
+    $enforcing = @($targetSamples | Where-Object { $_.power_target_enforcing -eq $true })
     $overVals = [double[]]@($exceeded | ForEach-Object { [math]::Max(0.0, [double]$_.package_power_w - [double]$_.power_target_w) })
+    $capCounts = @{}
+    foreach ($s in $targetSamples) {
+        $k = if ($s.cpu_cap) {
+            "max$($s.cpu_cap.max_pct)%/cores$($s.cpu_cap.cores_pct)%/boost$($s.cpu_cap.boost_mode)"
+        } elseif ($s.cpu_cap_max_pct) {
+            "max$($s.cpu_cap_max_pct)%"
+        } else { 'none' }
+        if (-not $capCounts.ContainsKey($k)) { $capCounts[$k] = 0 }
+        $capCounts[$k]++
+    }
 
     function Get-Avg([double[]]$a) { if ($a.Count -eq 0) { 0.0 } else { ($a | Measure-Object -Average).Average } }
     $avgPower = if ($power.Count -eq 0) { 0.0 } else { Get-Avg $power }
@@ -278,6 +289,9 @@ if (Test-Path $logPath) {
         }
         exceeded_samples    = $exceeded.Count
         exceeded_pct        = if ($targetSamples.Count -gt 0) { [math]::Round(100.0 * $exceeded.Count / $targetSamples.Count, 1) } else { 0.0 }
+        enforcing_samples   = $enforcing.Count
+        enforcing_pct       = if ($targetSamples.Count -gt 0) { [math]::Round(100.0 * $enforcing.Count / $targetSamples.Count, 1) } else { 0.0 }
+        cpu_cap_profile_counts = $capCounts
         exceeded_avg_over_w = [math]::Round($avgOver, 2)
         exceeded_max_over_w = [math]::Round($maxOver, 2)
         avg_package_plus_tolerance = [math]::Round($avgPower - $PowerTargetW - 0.15, 2)
@@ -304,10 +318,11 @@ if (Test-Path $logPath) {
     $sb.Add("样本数=$($targetSamples.Count) · 窗口 $([math]::Round(($report.duration_s), 1)) s · 负载 exit=$loadExit · NPU负载=$npuLoadOk")
     $sb.Add("封装功耗 W：min=$($report.package_power_w.min)  p50=$($report.package_power_w.p50)  avg=$($report.package_power_w.avg)  p95=$($report.package_power_w.p95)  max=$($report.package_power_w.max)")
     $sb.Add("超目标样本：$($exceeded.Count) / $($targetSamples.Count)（$($report.exceeded_pct)%）· 超出均值 +$([math]::Round($avgOver,2)) W · 最大 +$([math]::Round($maxOver,2)) W")
+    $sb.Add("功耗目标强制生效：$($enforcing.Count) / $($targetSamples.Count)（$($report.enforcing_pct)%）· 处理器限制档：" + (($capCounts.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' '))
     $sb.Add("CPU 利用率均值=$([math]::Round($avgCpu,1))% · NPU 利用率均值=$([math]::Round($avgNpu,1))% · 温度 avg=$([math]::Round($avgTemp,1))°C max=$([math]::Round($maxTemp,1))°C")
     $sb.Add("档位分布：" + (($levelCounts.GetEnumerator() | Sort-Object Name | ForEach-Object { "L$($_.Key)=$($_.Value)" }) -join ' '))
     $sb.Add("负载分类：" + (($classCounts.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' '))
-    $sb.Add('说明：5 W 为软件策略目标（超限后降档并告警），并非硬件硬限幅；平均封装功耗高于目标属正常物理限制。')
+    $sb.Add('说明：W 数值为软件策略目标而非硬件寄存器限幅；超目标时按目标启用分级处理器限制档（如 5 W → 关睿频 + 最大状态 20% + 核心上限 25%），NPU 满载或平台底噪高于目标时仍可能超出，报告如实统计实测值。')
     $sb -join "`n" | Set-Content $summaryTxtPath -Encoding UTF8
     Get-Content $summaryTxtPath | ForEach-Object { Write-Host $_ }
     Write-Host "报告目录：$runDir" -ForegroundColor Cyan

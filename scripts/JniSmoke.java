@@ -23,11 +23,11 @@ public class JniSmoke {
         System.out.println("snapshot_has_model=" + snapshot.contains("\"model\":{"));
         System.out.println("model_runs_on_npu=" + snapshot.contains("OpenVINO NPU"));
 
-        // 手动 5 档：应切到手动模式并立刻套用性能叠加层
+        // 手动 5 档：应切到手动模式并立刻套用（5 档满血不施加处理器限制档）
         String cmd = NativeBridge.INSTANCE.nativeCommand("{\"cmd\":\"set_manual_level\",\"level\":5}");
         System.out.println("cmd_ok=" + cmd.contains("\"ok\":true")
                 + " mode_manual=" + cmd.contains("\"mode\":\"manual\"")
-                + " perf_overlay=" + cmd.contains("\"overlay\":\"best-performance\"")
+                + " processor_cap_off=" + (cmd.contains("\"cpu_cap\":null") && cmd.contains("\"level_cap\":null"))
                 + " level5=" + cmd.contains("\"current\":5"));
 
         // 非法参数必须被拒绝

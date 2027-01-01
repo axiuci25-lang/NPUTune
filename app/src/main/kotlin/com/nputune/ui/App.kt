@@ -46,6 +46,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -62,6 +63,8 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -171,11 +174,6 @@ enum class Tab(val label: String, val pageTitle: String) {
 
 private val LEVEL_NAMES = mapOf(1 to "1 极省电", 2 to "2 省电", 3 to "3 均衡", 4 to "4 性能", 5 to "5 满血")
 private val LEVEL_SHORT = mapOf(1 to "极省电", 2 to "省电", 3 to "均衡", 4 to "性能", 5 to "满血")
-private val OVERLAY_NAMES = mapOf(
-    "best-power-efficiency" to "节能（Windows 电源模式）",
-    "balanced" to "平衡（Windows 电源模式）",
-    "best-performance" to "性能（Windows 电源模式）",
-)
 private val SOURCE_NAMES = mapOf(
     "manual" to "手动",
     "model" to "小模型决策",
@@ -185,7 +183,23 @@ private val SOURCE_NAMES = mapOf(
     "fallback" to "异常回退",
     "thermal-guard" to "温度保护强制降档",
     "init" to "初始化",
+    "model+power_target" to "小模型决策 + 功耗目标",
+    "manual+power_target" to "手动 + 功耗目标",
+    "heuristic+power_target" to "规则引擎 + 功耗目标",
+    "heuristic-warmup+power_target" to "规则预热 + 功耗目标",
+    "heuristic-no-model+power_target" to "规则引擎 + 功耗目标",
+    "fallback+power_target" to "异常回退 + 功耗目标",
+    "thermal-guard+power_target" to "温度保护 + 功耗目标",
 )
+
+private fun sourceLabel(src: String): String {
+    SOURCE_NAMES[src]?.let { return it }
+    if (src.endsWith("+power_target")) {
+        val base = src.removeSuffix("+power_target")
+        return (SOURCE_NAMES[base] ?: base) + " + 功耗目标"
+    }
+    return src.ifBlank { "—" }
+}
 
 private fun fmt(v: Double?, digits: Int = 1): String =
     if (v == null) "N/A" else String.format(Locale.US, "%.${digits}f", v)
@@ -467,15 +481,18 @@ fun NpuTuneApp(exePath: String, dataDir: String) {
 
     fun accept(s: JsonObject) {
         snap = s
-        val ts = s.dbl("ts", 0.0).toLong()
+        val e = s["error"]
+        val tick = s.int("tick", 0)
         val last = history.lastOrNull()
-        if (s["error"] == null && ts != last?.ts) {
+        if (e == null && tick > 0 && tick != last?.seq) {
+            val ts = s.dbl("sample_ts", s.dbl("last_tick_ms", s.dbl("ts", 0.0))).toLong()
             val npu = s.objOrNull("npu")
             val power = s.objOrNull("power")
             val thermal = s.objOrNull("thermal")
             val sys = s.objOrNull("system")
             val lvl = s.objOrNull("level")?.int("current", 3) ?: 3
             val p = HistoryPoint(
+                seq = tick,
                 ts = ts,
                 npuUtil = npu?.dbl("util_pct") ?: 0.0,
                 packageW = power?.dblOrNull("package_w") ?: power?.dblOrNull("soc_w") ?: 0.0,
@@ -752,6 +769,19 @@ private fun StatusStrip(s: JsonObject) {
 // 总览页
 // ============================================================================
 
+/// 把后端返回的处理器限制档对象转成简短文案，例如「CPU≤20% + 核心≤25% + 睿频关」
+private fun cpuCapText(cap: JsonObject?): String? {
+    if (cap == null) return null
+    val max = cap.intOrNull("max_pct") ?: return null
+    val cores = cap.intOrNull("cores_pct") ?: 100
+    val boost = cap.intOrNull("boost_mode") ?: 2
+    val parts = ArrayList<String>()
+    parts += "CPU≤$max%"
+    if (cores < 100) parts += "核心≤$cores%"
+    if (boost == 0) parts += "睿频关"
+    return parts.joinToString(" + ")
+}
+
 @Composable
 private fun OverviewPage(s: JsonObject, history: List<HistoryPoint>, exePath: String, dataDir: String, onSend: (JsonObject) -> Unit) {
     val p = LocalPalette.current
@@ -779,11 +809,18 @@ private fun OverviewPage(s: JsonObject, history: List<HistoryPoint>, exePath: St
     val load = s.objOrNull("load")
     val loadName = load?.str("name", "—") ?: "—"
     val loadHint = load?.str("hint", "") ?: ""
+    val modelDevice = model?.str("device", "") ?: ""
+    val modelOnNpu = model?.bool("ready") == true && modelDevice.contains("NPU")
+    val npuHint = when {
+        !npuPresent -> "未检测到 NPU"
+        modelOnNpu -> "AI Boost · GRU 模型在 NPU 推理"
+        else -> "Intel AI Boost"
+    }
 
     PageHeader(
         eyebrow = "Overview",
         title = "实时总览",
-        subtitle = "NPU / CPU 封装功耗（RAPL Package）/ GPU 与视频引擎负载 / 热区温度；GRU 小模型结合 6 类负载识别在设定区间内自动选档，经 Windows 电源模式与进程效率模式落地。",
+        subtitle = "NPU / CPU 封装功耗（RAPL Package）/ GPU 与视频引擎负载 / 热区温度；GRU 小模型结合 6 类负载识别在设定区间内自动选档，只在当前电源方案上直接控处理器频率/睿频/核心上限与进程效率模式，不切换电源方案，不改亮度/息屏/睡眠。",
     )
 
     StatusStrip(s)
@@ -797,7 +834,7 @@ private fun OverviewPage(s: JsonObject, history: List<HistoryPoint>, exePath: St
         if (narrow) {
             Column {
                 Row(Modifier.fillMaxWidth()) {
-                    StatCell("NPU 利用率", fmt(util, 1), "%", if (npuPresent) "Intel AI Boost" else "未检测到 NPU", p.accent, Modifier.weight(1f))
+                    StatCell("NPU 利用率", fmt(util, 2), "%", npuHint, p.accent, Modifier.weight(1f))
                     Box(Modifier.width(1.dp).height(92.dp).background(p.cardBorder.copy(alpha = 0.7f)))
                     StatCell("CPU 封装功耗", fmt(packageW, 2), "W", "RAPL Package · 整包", p.accent2, Modifier.weight(1f))
                 }
@@ -810,7 +847,7 @@ private fun OverviewPage(s: JsonObject, history: List<HistoryPoint>, exePath: St
             }
         } else {
             Row(Modifier.fillMaxWidth().height(96.dp)) {
-                StatCell("NPU 利用率", fmt(util, 1), "%", if (npuPresent) "Intel AI Boost" else "未检测到 NPU", p.accent, Modifier.weight(1f))
+                StatCell("NPU 利用率", fmt(util, 2), "%", npuHint, p.accent, Modifier.weight(1f))
                 VDivider()
                 StatCell("CPU 封装功耗", fmt(packageW, 2), "W", "RAPL Package · 整机 CPU 封装", p.accent2, Modifier.weight(1f))
                 VDivider()
@@ -819,6 +856,19 @@ private fun OverviewPage(s: JsonObject, history: List<HistoryPoint>, exePath: St
                 StatCell("CPU 利用率", fmt(sys?.dblOrNull("cpu_pct"), 1), "%", if (ac) "插电 · 电池 ${fmt(bat, 0)}%" else "电池供电 ${fmt(bat, 0)}%", p.success, Modifier.weight(1f))
             }
         }
+    }
+
+    if (npuPresent && modelOnNpu) {
+        Spacer(Modifier.height(8.dp))
+        val intervalS = ((s.objOrNull("settings")?.int("sample_interval_ms", 3000) ?: 3000) / 1000.0)
+        val inferUs = model?.dblOrNull("last_infer_us") ?: model?.dbl("infer_us", 0.0) ?: 0.0
+        val runCount = model?.int("infer_count", 0) ?: 0
+        Txt(
+            "NPU 读数说明：GRU 小模型确实运行在 NPU（${modelDevice}），每个采样周期（约 ${fmt(intervalS, 1)} s）只在 NPU 上推理约 ${fmt(inferUs, 0)} µs（本进程已完成 $runCount 次），其余时间 NPU 空闲，所以平均占用率常显示 0.00%；这是如实读数，不是模型跑在 GPU——本应用未安装 GPU 推理插件，GPU 3D 占用主要来自界面渲染。",
+            color = p.placeholder,
+            size = 11,
+            lineHeight = 17.sp,
+        )
     }
 
     // 两栏：智能调节 + 当前策略
@@ -851,7 +901,7 @@ private fun OverviewPage(s: JsonObject, history: List<HistoryPoint>, exePath: St
                     Column(horizontalAlignment = Alignment.End) {
                         Txt("决策来源", color = p.subText, size = 12)
                         Spacer(Modifier.height(4.dp))
-                        Pill(SOURCE_NAMES[source] ?: source.ifBlank { "—" }, color = if (source == "model") p.accent else p.subText)
+                        Pill(sourceLabel(source), color = if (source.startsWith("model")) p.accent else p.subText)
                     }
                 }
                 Spacer(Modifier.height(14.dp))
@@ -890,11 +940,16 @@ private fun OverviewPage(s: JsonObject, history: List<HistoryPoint>, exePath: St
         }
         val right: @Composable (Modifier) -> Unit = { m ->
             TechCard(modifier = m) {
-                SectionHeader("当前生效策略", "电源模式叠加层与 NPU 活跃进程效率模式")
+                SectionHeader("当前生效策略", "只控处理器：当前电源方案直接限频/睿频/核心上限 + NPU 活跃进程效率模式；不切方案、不改亮度/息屏/睡眠")
                 Spacer(Modifier.height(14.dp))
                 val knobs = s.objOrNull("knobs")
-                val overlay = knobs?.str("overlay", "") ?: ""
-                PolicyRow("电源模式", OVERLAY_NAMES[overlay] ?: overlay.ifBlank { "—" }, if (curLevel <= 2) p.accent2 else if (curLevel == 3) p.accent else p.warning)
+                val capText = cpuCapText(knobs?.objOrNull("cpu_cap"))
+                val isTargetCap = knobs?.objOrNull("target_cap") != null
+                PolicyRow(
+                    if (isTargetCap) "处理器限制（功耗目标）" else "处理器限制（档位）",
+                    capText ?: "未限制 · 处理器原方案",
+                    if (capText == null) p.subText else if (isTargetCap) p.warning else if (curLevel <= 2) p.accent2 else p.accent,
+                )
                 Spacer(Modifier.height(10.dp))
                 PolicyRow("进程 EcoQoS", if (knobs?.bool("ecoqos") == true) "已对 NPU 活跃进程开启" else "未开启", if (knobs?.bool("ecoqos") == true) p.accent2 else p.subText)
                 Spacer(Modifier.height(10.dp))
@@ -904,10 +959,18 @@ private fun OverviewPage(s: JsonObject, history: List<HistoryPoint>, exePath: St
                 Spacer(Modifier.height(10.dp))
                 val targetW = s.objOrNull("power_target")?.dbl("w", 0.0) ?: 0.0
                 val targetExceeded = s.objOrNull("power_target")?.bool("exceeded", false) ?: false
+                val targetEnforcing = s.objOrNull("power_target")?.bool("enforcing", false) ?: false
+                val cpuCap = cpuCapText(s.objOrNull("power_target")?.objOrNull("cpu_cap"))
                 PolicyRow(
                     "功耗目标（软件策略）",
-                    if (targetW > 0.0) "${fmt(targetW, 2)} W" + (if (targetExceeded) " · 当前超限已降档" else " · 目标内") else "未启用",
-                    if (targetW <= 0.0) p.subText else if (targetExceeded) p.danger else p.success,
+                    if (targetW > 0.0) {
+                        "${fmt(targetW, 2)} W" + when {
+                            targetEnforcing && cpuCap != null -> " · 超限降档 + $cpuCap"
+                            targetExceeded -> " · 当前超限已降档"
+                            else -> " · 目标内"
+                        }
+                    } else "未启用",
+                    if (targetW <= 0.0) p.subText else if (targetExceeded) p.danger else if (targetEnforcing) p.warning else p.success,
                 )
                 Spacer(Modifier.height(14.dp))
                 Box(Modifier.fillMaxWidth().height(1.dp).background(p.cardBorder.copy(alpha = 0.7f)))
@@ -954,12 +1017,21 @@ private fun VDivider() {
 @Composable
 private fun PolicyRow(label: String, value: String, dotColor: Color) {
     val p = LocalPalette.current
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-        Box(Modifier.size(5.dp).clip(RoundedCornerShape(999.dp)).background(dotColor))
+    Row(verticalAlignment = Alignment.Top, modifier = Modifier.fillMaxWidth()) {
+        Box(Modifier.padding(top = 5.dp).size(5.dp).clip(RoundedCornerShape(999.dp)).background(dotColor))
         Spacer(Modifier.width(9.dp))
         Txt(label, color = p.subText, size = 12)
-        Spacer(Modifier.weight(1f))
-        Txt(value, color = p.text, size = 12, weight = FontWeight.Medium, maxLines = 1)
+        Spacer(Modifier.width(12.dp))
+        Txt(
+            value,
+            color = p.text,
+            size = 12,
+            weight = FontWeight.Medium,
+            modifier = Modifier.weight(1f),
+            textAlign = TextAlign.End,
+            maxLines = 2,
+            lineHeight = 16.sp,
+        )
     }
 }
 
@@ -967,10 +1039,17 @@ private fun PolicyRow(label: String, value: String, dotColor: Color) {
 private fun HistoryCard(s: JsonObject, history: List<HistoryPoint>) {
     val p = LocalPalette.current
     val grid = p.cardBorder.copy(alpha = 0.55f)
+    val intervalMs = s.objOrNull("settings")?.int("sample_interval_ms", 3000) ?: 3000
+    var hoverIdx by remember { mutableStateOf(-1) }
+    val currentHistory by rememberUpdatedState(history)
+    val fmtClock = remember { java.text.SimpleDateFormat("HH:mm:ss", Locale.US) }
+    val activeIdx = hoverIdx.takeIf { it in history.indices }
+    val activePoint = activeIdx?.let { history[it] }
+
     TechCard(modifier = Modifier.fillMaxWidth()) {
         SectionHeader(
             title = "历史曲线",
-            subtitle = "最近 ${history.size} 个采样点 · 采样间隔 ${s.objOrNull("settings")?.int("sample_interval_ms", 3000)} ms · 累计周期 ${s.int("tick", 0)}",
+            subtitle = "最近 ${history.size} 个采样点 · 采样间隔 ${intervalMs} ms · 累计周期 ${s.int("tick", 0)} · 鼠标悬停查看具体数值",
             trailing = {
                 Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
                     LegendDot(p.accent, "NPU 利用率 0–100%")
@@ -981,39 +1060,183 @@ private fun HistoryCard(s: JsonObject, history: List<HistoryPoint>) {
             },
         )
         Spacer(Modifier.height(14.dp))
-        Canvas(modifier = Modifier.fillMaxWidth().height(180.dp)) {
-            val w = size.width
-            val h = size.height
-            for (i in 0..4) {
-                val y = h * i / 4f
-                drawLine(grid, Offset(0f, y), Offset(w, y), strokeWidth = 1f)
-            }
-            if (history.size < 2) return@Canvas
-            fun build(sel: (HistoryPoint) -> Float): Path {
-                val path = Path()
-                history.forEachIndexed { idx, pt ->
-                    val x = w * idx / (history.size - 1).toFloat()
-                    val y = h * (1f - sel(pt).coerceIn(0f, 1f))
-                    if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+            Column(
+                modifier = Modifier.width(44.dp).height(180.dp),
+                verticalArrangement = Arrangement.SpaceBetween,
+                horizontalAlignment = Alignment.End,
+            ) {
+                listOf("40 W", "30 W", "20 W", "10 W", "0 W").forEach {
+                    Txt(it, color = p.placeholder, size = 10, maxLines = 1)
                 }
-                return path
             }
-            drawPath(build { (it.npuUtil / 100.0).toFloat() }, p.accent, style = Stroke(width = 2.2f, cap = StrokeCap.Round))
-            drawPath(build { (it.packageW / 40.0).toFloat() }, p.accent2, style = Stroke(width = 2.2f, cap = StrokeCap.Round))
-            drawPath(build { ((it.tempC - 30.0) / 60.0).toFloat() }, p.warning, style = Stroke(width = 2.2f, cap = StrokeCap.Round))
-            drawPath(
-                build { (((it.level - 1) / 4.0) * 0.92 + 0.04).toFloat() },
-                p.subText,
-                style = Stroke(width = 1.5f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(7f, 6f))),
+            Spacer(Modifier.width(7.dp))
+            BoxWithConstraints(modifier = Modifier.weight(1f).height(180.dp)) {
+                val chartWidth = maxWidth
+                Canvas(
+                    modifier = Modifier.fillMaxSize().pointerInput(history.size) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val count = currentHistory.size
+                                when (event.type) {
+                                    PointerEventType.Enter, PointerEventType.Move -> {
+                                        val pos = event.changes.firstOrNull()?.position
+                                        if (pos != null && count > 0) {
+                                            val ratio = (pos.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                            hoverIdx = if (count <= 1) 0
+                                            else (ratio * (count - 1)).toInt().coerceIn(0, count - 1)
+                                        }
+                                    }
+                                    PointerEventType.Exit -> hoverIdx = -1
+                                    else -> Unit
+                                }
+                            }
+                        }
+                    },
+                ) {
+                    val w = size.width
+                    val h = size.height
+                    for (i in 0..4) {
+                        val y = h * i / 4f
+                        drawLine(grid, Offset(0f, y), Offset(w, y), strokeWidth = 1f)
+                    }
+                    if (history.size < 2) return@Canvas
+                    fun build(sel: (HistoryPoint) -> Float): Path {
+                        val path = Path()
+                        history.forEachIndexed { idx, pt ->
+                            val x = w * idx / (history.size - 1).toFloat()
+                            val y = h * (1f - sel(pt).coerceIn(0f, 1f))
+                            if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                        }
+                        return path
+                    }
+                    fun yOf(sel: (HistoryPoint) -> Float, pt: HistoryPoint): Float =
+                        h * (1f - sel(pt).coerceIn(0f, 1f))
+
+                    val npuSel: (HistoryPoint) -> Float = { (it.npuUtil / 100.0).toFloat() }
+                    val pkgSel: (HistoryPoint) -> Float = { (it.packageW / 40.0).toFloat() }
+                    val tempSel: (HistoryPoint) -> Float = { ((it.tempC - 30.0) / 60.0).toFloat() }
+                    val lvlSel: (HistoryPoint) -> Float = { (((it.level - 1) / 4.0) * 0.92 + 0.04).toFloat() }
+
+                    drawPath(build(npuSel), p.accent, style = Stroke(width = 2.2f, cap = StrokeCap.Round))
+                    drawPath(build(pkgSel), p.accent2, style = Stroke(width = 2.2f, cap = StrokeCap.Round))
+                    drawPath(build(tempSel), p.warning, style = Stroke(width = 2.2f, cap = StrokeCap.Round))
+                    drawPath(
+                        build(lvlSel),
+                        p.subText,
+                        style = Stroke(width = 1.5f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(7f, 6f))),
+                    )
+                    // 末端亮点
+                    val last = history.last()
+                    val lx = w
+                    val ly = yOf(pkgSel, last)
+                    drawCircle(p.accent2, radius = 3.5f, center = Offset(lx - 2f, ly))
+
+                    // 悬停十字线与四个数据点
+                    val idx = hoverIdx.takeIf { it in history.indices }
+                    if (idx != null) {
+                        val pt = history[idx]
+                        val cx = w * idx / (history.size - 1).toFloat()
+                        drawLine(p.text.copy(alpha = 0.38f), Offset(cx, 0f), Offset(cx, h), strokeWidth = 1.2f)
+                        listOf(
+                            p.accent to yOf(npuSel, pt),
+                            p.accent2 to yOf(pkgSel, pt),
+                            p.warning to yOf(tempSel, pt),
+                            p.subText to yOf(lvlSel, pt),
+                        ).forEach { (color, cy) ->
+                            drawCircle(color, radius = 4.5f, center = Offset(cx, cy))
+                            drawCircle(Color.Black.copy(alpha = 0.55f), radius = 1.8f, center = Offset(cx, cy))
+                        }
+                    }
+                }
+                if (history.size < 2) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Txt(
+                            if (history.isEmpty()) "等待首个采样点…" else "已采集 1 个点，等待下一个采样周期…",
+                            color = p.placeholder,
+                            size = 12,
+                        )
+                    }
+                }
+                if (activeIdx != null && activePoint != null) {
+                    val ratio = if (history.size <= 1) 0f else activeIdx / (history.size - 1).toFloat()
+                    val pointX = chartWidth * ratio
+                    val tipW = 204.dp
+                    val rawX = if (ratio > 0.55f) pointX - tipW - 12.dp else pointX + 12.dp
+                    val tipX = rawX.coerceIn(0.dp, (chartWidth - tipW).coerceAtLeast(0.dp))
+                    Column(
+                        modifier = Modifier
+                            .width(tipW)
+                            .offset(x = tipX, y = 8.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(p.surfaceHigh.copy(alpha = 0.96f))
+                            .border(1.dp, p.accent.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Txt(
+                            "采样 #${activePoint.seq} · ${fmtClock.format(java.util.Date(activePoint.ts))}",
+                            color = p.text,
+                            size = 11,
+                            weight = FontWeight.Medium,
+                            maxLines = 1,
+                        )
+                        HistoryTipRow(p.accent, "NPU 利用率", String.format(Locale.US, "%.2f%%", activePoint.npuUtil))
+                        HistoryTipRow(p.accent2, "CPU 封装功耗", String.format(Locale.US, "%.2f W", activePoint.packageW))
+                        HistoryTipRow(p.warning, "温度", String.format(Locale.US, "%.1f °C", activePoint.tempC))
+                        HistoryTipRow(p.success, "CPU 利用率（参考）", String.format(Locale.US, "%.1f%%", activePoint.cpuPct))
+                        HistoryTipRow(p.subText, "档位", "L${activePoint.level}")
+                    }
+                }
+            }
+            Spacer(Modifier.width(7.dp))
+            Column(
+                modifier = Modifier.width(44.dp).height(180.dp),
+                verticalArrangement = Arrangement.SpaceBetween,
+                horizontalAlignment = Alignment.Start,
+            ) {
+                listOf("90 °C", "75 °C", "60 °C", "45 °C", "30 °C").forEach {
+                    Txt(it, color = p.placeholder, size = 10, maxLines = 1)
+                }
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Row(modifier = Modifier.fillMaxWidth().padding(start = 51.dp, end = 51.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (history.isNotEmpty()) {
+                Txt(fmtClock.format(java.util.Date(history.first().ts)), color = p.placeholder, size = 10)
+            }
+            Spacer(Modifier.weight(1f))
+            Txt(
+                if (history.size >= 2) "共 ${history.size} 个采样点 · 间隔 ${String.format(Locale.US, "%.1f", intervalMs / 1000.0)} 秒"
+                else "等待曲线数据",
+                color = p.placeholder,
+                size = 10,
             )
-            // 末端亮点
-            val last = history.last()
-            val lx = w
-            val ly = h * (1f - (last.packageW / 40.0).toFloat().coerceIn(0f, 1f))
-            drawCircle(p.accent2, radius = 3.5f, center = Offset(lx - 2f, ly))
+            Spacer(Modifier.weight(1f))
+            if (history.isNotEmpty()) {
+                Txt(fmtClock.format(java.util.Date(history.last().ts)), color = p.placeholder, size = 10)
+            }
         }
         Spacer(Modifier.height(6.dp))
-        Txt("曲线把不同量纲归一化到同一坐标系：功耗满量程 40 W，温度映射 30–90 °C，档位按 1–5 线性铺开。", color = p.placeholder, size = 11)
+        Txt(
+            "左侧纵轴为 CPU 封装功耗（0–40 W），右侧纵轴为温度（30–90 °C）；NPU 利用率按 0–100% 映射，档位 1–5 虚线铺开。鼠标移到曲线上可查看该采样点的 NPU、功耗、温度、CPU 与档位具体数值。",
+            color = p.placeholder,
+            size = 11,
+            lineHeight = 17.sp,
+        )
+    }
+}
+
+@Composable
+private fun HistoryTipRow(color: Color, label: String, value: String) {
+    val p = LocalPalette.current
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(6.dp).clip(RoundedCornerShape(999.dp)).background(color))
+        Spacer(Modifier.width(6.dp))
+        Txt(label, color = p.subText, size = 11)
+        Spacer(Modifier.weight(1f))
+        Txt(value, color = p.text, size = 11, weight = FontWeight.Medium, maxLines = 1)
     }
 }
 
@@ -1076,7 +1299,7 @@ private fun PowerPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
                 }
                 Spacer(Modifier.height(6.dp))
                 Txt(
-                    "来源：PDH \\Energy Meter(*)\\Power 的 rapl_package0_pkg（mW → W），读数随 CPU 负载与电源模式波动（本机空闲数瓦到十余瓦、活跃可达约 27 W）；无需安装 PawnIO 内核驱动。",
+                    "来源：PDH \\Energy Meter(*)\\Power 的 rapl_package0_pkg（mW → W），读数随 CPU 负载与档位波动（本机空闲数瓦到十余瓦、活跃可达约 27 W）；无需安装 PawnIO 内核驱动。",
                     color = p.subText,
                     size = 13,
                     lineHeight = 19.sp,
@@ -1098,15 +1321,17 @@ private fun PowerPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
         val pt = s.objOrNull("power_target")
         val targetW = pt?.dbl("w", 0.0) ?: 0.0
         val exceeded = pt?.bool("exceeded", false) ?: false
+        val enforcing = pt?.bool("enforcing", false) ?: false
+        val cpuCap = cpuCapText(pt?.objOrNull("cpu_cap"))
         val overW = pt?.dbl("over_w", 0.0) ?: 0.0
         var customW by remember { mutableStateOf("") }
         val parsedW = customW.toDoubleOrNull()
         val validW = parsedW != null && parsedW >= 0.5 && parsedW <= 45.0
         SectionHeader(
             "精准功耗目标（W）",
-            "按 RAPL 封装功耗实测值比对：超出目标 0.15 W 容差即自动降档并告警，支持 0.1 W 精度（如 5.0 W）",
+            "按 RAPL 封装功耗实测值比对：超出目标 0.15 W 容差即自动降档并告警，支持 0.1 W 精度（如 5.0 W）；超限显著时启用分级处理器限制档（5 W 档：关睿频 + 最大状态 20% + 核心上限 25%，实测满载约 5.5 W）",
             trailing = {
-                if (targetW > 0.0) Pill("目标 ${fmt(targetW, 1)} W", if (exceeded) p.danger else p.success)
+                if (targetW > 0.0) Pill(if (enforcing && cpuCap != null) "限耗中 · $cpuCap" else "目标 ${fmt(targetW, 1)} W", if (exceeded) p.danger else if (enforcing) p.warning else p.success)
                 else Pill("未启用", p.placeholder)
             },
         )
@@ -1114,10 +1339,12 @@ private fun PowerPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
         Txt(
             when {
                 targetW <= 0.0 -> "当前未设置功耗目标 · 实测封装 ${fmt(packageW, 2)} W"
+                exceeded && enforcing && cpuCap != null -> "当前 ${fmt(packageW, 2)} W 超过目标 ${fmt(targetW, 2)} W（超出 +${fmt(overW, 2)} W）· 已降档 + 处理器限制（$cpuCap，最小 5%）生效中；若 NPU 满载或平台底噪高于目标，界面会如实显示实测 W"
                 exceeded -> "当前 ${fmt(packageW, 2)} W 超过目标 ${fmt(targetW, 2)} W（超出 +${fmt(overW, 2)} W）· 已降档并触发告警"
+                enforcing && cpuCap != null -> "当前 ${fmt(packageW, 2)} W · 处理器限制（$cpuCap，最小 5%）生效中，待功耗回落到目标 85% 以下并连续 2 次采样后解除"
                 else -> "当前 ${fmt(packageW, 2)} W ≤ 目标 ${fmt(targetW, 2)} W · 目标内"
             },
-            color = if (exceeded) p.danger else p.text,
+            color = if (exceeded) p.danger else if (enforcing) p.warning else p.text,
             size = 13,
             lineHeight = 19.sp,
         )
@@ -1176,7 +1403,7 @@ private fun PowerPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
         }
         Spacer(Modifier.height(8.dp))
         Txt(
-            "说明：Intel NPU 驱动只暴露只读功率域（canControl=0，set 返回 unsupported），Windows 没有公开的 NPU 硬功耗上限接口，因此 5 W 等数值是软件策略目标而非硬件寄存器限幅；它通过降档（Windows 电源模式叠加层 + EcoQoS）把整机/封装功耗往目标压，极端 NPU 满载时实际值仍可能高于目标，界面如实显示实测 W 而不伪造结果。",
+            "说明：Intel NPU 驱动只暴露只读功率域（canControl=0，set 返回 unsupported），Windows 没有公开的 NPU 硬功耗上限接口，因此瓦数是软件策略目标而非硬件寄存器限幅。关键实测：系统默认激进睿频会让「最大处理器状态」失效；当前策略按目标选用处理器限制档——5 W 档关闭睿频、最大状态 20%、核心上限 25%（约 2/8 核），本机 4 核 CPU 满载实测约 5.5 W（两次压测 5.49–5.50 W）；约 10 W 档仅关闭睿频（约 10.4 W）；约 20 W 档限制睿频与最大状态 60%（约 24 W）。NPU 满载或平台底噪高于目标时仍可能超目标，界面如实显示实测 W，不伪造结果；目标关闭、解除或退出时自动恢复原电源方案的处理器设置。",
             color = p.subText,
             size = 12,
             lineHeight = 18.sp,
@@ -1408,6 +1635,7 @@ private fun ModelPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
     }
     val ready = model.bool("ready")
     val warmup = model.bool("warmup")
+    val modelDevice = model.str("device", "CPU · ONNX Runtime CPU EP · 1 线程")
 
     TechCard(modifier = Modifier.fillMaxWidth()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1450,7 +1678,9 @@ private fun ModelPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
             val lossDelta = model.dblOrNull("loss_delta") ?: 0.0
             MiniStat("Loss 起始 → 当前", "${fmt(lossStart, 3)} → ${fmt(lossNow, 3)}（${if (lossDelta <= 0) "" else "+"}${fmt(lossDelta, 3)}）", if (lossDelta <= 0) p.success else p.warning)
             MiniStat("参数漂移 ‖ΔW‖", fmt(model.dblOrNull("param_drift"), 4), p.warning)
-            MiniStat("推理耗时", "${fmt(model.dblOrNull("infer_us"), 0)} µs", p.warning)
+            MiniStat("模型推理累计", "${model.int("infer_count", 0)} 次", p.accent)
+            MiniStat("最近单次推理", "${fmt(model.dblOrNull("last_infer_us"), 0)} µs", p.accent)
+            MiniStat("推理耗时（EMA）", "${fmt(model.dblOrNull("infer_us"), 0)} µs", p.warning)
             MiniStat("重置次数", "${model.int("reset_count", 0)}", p.subText)
         }
     }
@@ -1482,6 +1712,17 @@ private fun ModelPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
             MiniStat("CPU 利用率", "${fmt(sys?.dblOrNull("cpu_pct"), 1)}%", p.accent2)
             MiniStat("GPU 3D 引擎", if (sys?.dblOrNull("gpu_3d_pct") == null) "N/A" else "${fmt(sys?.dblOrNull("gpu_3d_pct"), 1)}%", p.warning)
             MiniStat("视频编解码引擎", if (sys?.dblOrNull("video_codec_pct") == null) "N/A" else "${fmt(sys?.dblOrNull("video_codec_pct"), 1)}%", p.success)
+        }
+        if (modelDevice.contains("NPU")) {
+            Spacer(Modifier.height(12.dp))
+            Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(p.surfaceHigh).padding(horizontal = 14.dp, vertical = 12.dp)) {
+                Txt(
+                    "模型确实运行在 NPU（OpenVINO NPU 插件）：每次推理通常只需几十到几千微秒，而采样间隔约 3 秒，NPU 利用率是 PDH 统计的实时引擎占用平均值，所以空闲时四舍五入接近 0.00%。这里的 GPU 3D/Compute 读数与模型推理无关，本应用未安装 GPU 推理插件；界面里标为 NPU 的计数器识别的是 AI Boost 的无 3D 适配器 Compute 引擎（部分驱动也报 Neural）。",
+                    color = p.subText,
+                    size = 12,
+                    lineHeight = 18.sp,
+                )
+            }
         }
     }
 
@@ -1582,7 +1823,7 @@ private fun ModelPage(s: JsonObject, onSend: (JsonObject) -> Unit) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Txt(fmtTime.format(java.util.Date(o.dbl("ts_ms", 0.0).toLong())), color = p.placeholder, size = 11, modifier = Modifier.width(64.dp))
                         Txt(LEVEL_NAMES[lvl] ?: "$lvl 档", color = if (manual) p.accent2 else p.accent, size = 12, weight = FontWeight.SemiBold, modifier = Modifier.width(76.dp))
-                        Txt(SOURCE_NAMES[src] ?: src.ifBlank { "—" }, color = p.text, size = 12, modifier = Modifier.width(128.dp), maxLines = 1)
+                        Txt(sourceLabel(src), color = p.text, size = 12, modifier = Modifier.width(128.dp), maxLines = 2)
                         Txt(o.str("load_name", "—"), color = p.subText, size = 11, maxLines = 1)
                         Spacer(Modifier.weight(1f))
                         val probs = o.arr("probs").mapNotNull { pr -> (pr as? kotlinx.serialization.json.JsonPrimitive)?.content?.toDoubleOrNull() }
